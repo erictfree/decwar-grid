@@ -1,0 +1,2284 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>DECWAR Grid – Phosphor Vector p5.js (Zoom)</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <script src="https://unpkg.com/p5@1.9.2/lib/p5.min.js"></script>
+    <style>
+      html, body { margin: 0; padding: 0; background: #050608; color: #0a0; }
+      canvas { display: block; }
+    </style>
+  </head>
+  <body>
+    <script>
+      // -------- config --------
+      // const API_BASE = "http://localhost:3001";
+      const API_BASE = "https://decwarjs.com";
+
+      const ENDPOINTS = {
+        ships: "/api/players",
+        planets: "/api/planets",
+        stars: "/api/stars",
+        blackholes: "/api/blackholes",
+      };
+
+  const ROWS = 75, COLS = 75;
+  const GRID_PAD = 20;
+  const POLL_MS = 5200;
+  // ---- testing toggles ----
+  const ENABLE_TEST_EVENTS = false;  // turn random demo spawners ON/OFF
+
+      // ====== LIVE EVENT CONFIG (SSE) ======
+      const EVENTS_API_BASE = "https://decwarjs.com/api"; // events live here
+
+      // Only listen to what we care about (server may pre-filter)
+      const EVENT_TYPES = [
+        "ship_destroyed","ship_moved",
+        "phaser","torpedo","ship_hit","ship_hull_changed",
+        "shields_toggled","shields_changed",
+        "planet_captured","planet_base_created","planet_base_removed","planet_hit",
+        "comms","nova_triggered"
+      ];
+
+      // Live events state
+  let eventSource = null;
+  let eventRetry = 0;
+  let eventStartAt = 0; // for client-side "fresh only" filtering if payloads include timestamps
+      const MAX_EVENT_RETRY_MS = 15000;
+
+      // Utility: find by id with flexible keying
+      function findById(arr, id) {
+        if (!Array.isArray(arr) || id == null) return null;
+        return arr.find(x => x?.id === id || x?.name === id);
+      }
+
+      function clampRetry(ms){ return Math.min(ms, MAX_EVENT_RETRY_MS); }
+
+      function startEventStream() {
+        try {
+          if (eventSource) { try { eventSource.close(); } catch(_){} }
+          const params = new URLSearchParams();
+          if (Array.isArray(EVENT_TYPES) && EVENT_TYPES.length) {
+            params.set("types", EVENT_TYPES.join(","));
+          }
+          const url = `${EVENTS_API_BASE}/events${params.toString()?`?${params.toString()}`:""}`;
+          const es = new EventSource(url, { withCredentials: false });
+          eventSource = es;
+
+          es.onopen = () => {
+            eventRetry = 0;
+            // mark as connected so HUD stops showing "connecting..." if we haven't polled yet
+            timestamp = timestamp || Date.now();
+            // console.debug("SSE connected", url);
+          };
+
+          es.onerror = () => {
+            // console.warn("SSE error; will retry");
+            try { es.close(); } catch(_){ }
+            scheduleEventReconnect();
+          };
+
+          // Some servers send specific event types ("event:")
+          for (const t of EVENT_TYPES) {
+            es.addEventListener(t, ev => handleEvent(t, ev));
+          }
+          // Fallback: generic message handler with { type, payload }
+          es.onmessage = (ev) => handleEvent(null, ev);
+        } catch (e) {
+          // console.error("SSE init failed", e);
+          scheduleEventReconnect();
+        }
+      }
+
+      function scheduleEventReconnect(){
+        const backoff = clampRetry(1000 * Math.pow(2, Math.min(5, eventRetry++)) + Math.random()*500);
+        setTimeout(startEventStream, backoff);
+      }
+
+      function parseEventData(ev){
+        try { return JSON.parse(ev.data); } catch(_) { return null; }
+      }
+
+      function handleEvent(explicitType, ev) {
+        const data = parseEventData(ev);
+        if (!data) return;
+        const type = explicitType || data.type || data.event;
+        const payload = data.payload ?? data;
+        if (!type) return;
+        // Optional client-side fresh-only filter if payloads include a time field
+        if (eventStartAt) {
+          const pt = payload?.ts ?? payload?.timestamp ?? payload?.time ?? payload?.t;
+          if (pt != null) {
+            let tm = null;
+            if (typeof pt === 'number') tm = pt;
+            else if (typeof pt === 'string') {
+              const parsed = Date.parse(pt);
+              if (!Number.isNaN(parsed)) tm = parsed;
+            }
+            if (tm && tm < eventStartAt) return; // ignore backlog
+          }
+        }
+        (eventHandlers[type] || eventHandlers.__default)(payload, type);
+        // Note activity
+        timestamp = Date.now();
+      }
+
+      // Public entry: start stream and mark fresh-only threshold
+      function connectEventsStream() {
+        eventStartAt = Date.now();
+        startEventStream();
+      }
+
+      // ====== EVENT → WORLD RESOLVERS ======
+      function findShipByName(name) {
+        const n = String(name||"").toLowerCase();
+        return ships.find(s => String(s.shipName||s.name||"").toLowerCase() === n);
+      }
+      function findPlanetByName(name) {
+        const n = String(name||"").toLowerCase();
+        return planets.find(p => String(p.name||"").toLowerCase() === n);
+      }
+      function findEntityAtCell(kind, v, h) {
+        const arr = (kind === "ship") ? ships
+                 : (kind === "planet" || kind === "base") ? planets
+                 : (kind === "star") ? stars
+                 : (kind === "blackhole") ? blackholes
+                 : [];
+        return arr.find(e => e?.position?.v === v && e?.position?.h === h);
+      }
+
+      // ====== POSITIONED STARTERS (cells → pixels) ======
+      function startSmallExplosionAtCell(v, h) {
+        const g = gridGeom(); const p = gridToPx1(v, h, g);
+        const baseR = Math.max(6, g.cell * 0.28);
+        const parts = [];
+        for (let i=0;i<SX_PARTS;i++) parts.push({ ang: random(TWO_PI), spd: (0.9+random()*0.8)*g.cell });
+        smallExplosions.push({ x:p.x, y:p.y, t0: millis(), baseR, parts });
+      }
+
+      function startCommAtCell(v, h) {
+        const g = gridGeom(); const p = gridToPx1(v, h, g);
+        const maxR = Math.max(g.cell * COMM_MAX_RADIUS_CELLS, 24);
+        comms.push({ x: p.x, y: p.y, t0: millis(), maxR });
+      }
+
+      function startSupernovaAtCell(v, h) {
+        const g = gridGeom(); const p = gridToPx1(v, h, g);
+        const baseR = Math.max(6, g.cell * 0.35);
+        const parts = [];
+        for (let i=0;i<SN_PARTICLES;i++) {
+          const ang = random(TWO_PI);
+          const speed = (0.9 + random() * 1.6) * g.cell;
+          const life = 0.7 + random() * 0.6;
+          parts.push({ ang, speed, life });
+        }
+        supernovas.push({ x: p.x, y: p.y, t0: millis(), baseR, parts });
+      }
+
+      // Generic phaser/torp from/to cells (works for ship→anything)
+      function firePhaserFromToCells(vFrom, hFrom, vTo, hTo) {
+        const g = gridGeom();
+        const start = gridToPx1(vFrom, hFrom, g);
+        const end   = gridToPx1(vTo,   hTo,   g);
+        const now = millis();
+        // draw phase + hold are already respected by updateAndDrawPhasers()
+        phasers.push({ start, end, t0: now });
+      }
+
+      function fireTorpedoFromToCells(vFrom, hFrom, vTo, hTo) {
+        const g = gridGeom();
+        const start = gridToPx1(vFrom, hFrom, g);
+        const end   = gridToPx1(vTo,   hTo,   g);
+        const now = millis();
+        // give the firing ship a temporary aim if we can identify it
+        // (optional: derive angle for nicer heading cue)
+        const dx = end.x - start.x, dy = end.y - start.y;
+        const aim = Math.atan2(dy, dx);
+        // we try to find a ship at from-cell to store aim under a synthetic key
+        const sh = findEntityAtCell("ship", vFrom, hFrom);
+        const key = sh ? shipKey(sh) : `cell:${vFrom},${hFrom}`;
+        shipAim.set(key, { angle: aim, until: now + TORPEDO_TRAVEL_MS + 400 });
+
+        torpedoes.push({
+          start, end,
+          t0: now,
+          duration: TORPEDO_TRAVEL_MS,
+          trail: [],
+          exploded: false,
+          explosionT: 0,
+        });
+      }
+
+      // ====== SHIELD RIPPLE FX ======
+      const SHIELD_MS = 1200;               // total duration
+      const SHIELD_RINGS = 3;               // expanding rings count
+      const SHIELD_RING_SPACING = 160;      // ms between rings
+      let shieldRipples = [];               // {x,y,t0, up:boolean, baseR}
+
+      function startShieldRippleAtCell(v, h, up=true) {
+        const g = gridGeom();
+        const p = gridToPx1(v, h, g);
+        const baseR = Math.max(8, g.cell * 0.55);
+        shieldRipples.push({ x:p.x, y:p.y, t0: millis(), up, baseR });
+      }
+
+      function updateAndDrawShieldRipples() {
+        const now = millis();
+        for (let i = shieldRipples.length - 1; i >= 0; i--) {
+          const fx = shieldRipples[i];
+          const age = now - fx.t0;
+          const total = SHIELD_MS + SHIELD_RING_SPACING * (SHIELD_RINGS - 1);
+          if (age > total) { shieldRipples.splice(i,1); continue; }
+
+          // soft halo that gently breathes
+          const p = constrain(age / SHIELD_MS, 0, 1);
+          const haloR = fx.baseR * (1.0 + 0.15 * Math.sin(p * TWO_PI));
+          noFill();
+          stroke(P.G[0], P.G[1], P.G[2], fx.up ? 190*(1-p) : 140*(1-p));
+          strokeWeight(1.8 / currentStrokeScale());
+          withGlow(18, 'rgba(0,170,0,0.65)');
+          circle(fx.x, fx.y, haloR * 2);
+          clearGlow();
+
+          // expanding rings
+          for (let k = 0; k < SHIELD_RINGS; k++) {
+            const t = age - k * SHIELD_RING_SPACING;
+            if (t <= 0 || t >= SHIELD_MS) continue;
+            const q = t / SHIELD_MS; // 0..1
+            const r = lerp(fx.baseR * 0.9, fx.baseR * 2.6, q);
+            const a = (fx.up ? 180 : 120) * (1 - q);
+            noFill();
+            stroke(P.G[0], P.G[1], P.G[2], a);
+            strokeWeight(1.4 / currentStrokeScale());
+            withGlow(12, 'rgba(0,170,0,0.5)');
+            circle(fx.x, fx.y, r * 2);
+            clearGlow();
+          }
+        }
+      }
+
+      // ====== PLANET CAPTURE FLARE ======
+      const CAP_MS = 1800;
+      const CAP_RINGS = 4;
+      let captures = []; // {x,y,t0, baseR}
+
+      function startCaptureAtCell(v, h) {
+        const g = gridGeom(); const p = gridToPx1(v, h, g);
+        const baseR = Math.max(8, g.cell * 0.6);
+        captures.push({ x:p.x, y:p.y, t0: millis(), baseR });
+      }
+
+      function updateAndDrawCaptures() {
+        const now = millis();
+        for (let i = captures.length - 1; i >= 0; i--) {
+          const fx = captures[i];
+          const t = now - fx.t0;
+          if (t > CAP_MS) { captures.splice(i,1); continue; }
+
+          const p = t / CAP_MS;
+
+          // blip flash
+          if (t < 220) {
+            const r = lerp(fx.baseR*0.6, fx.baseR*1.8, t/220);
+            noStroke(); fill(P.G[0], P.G[1], P.G[2], 200*(1 - t/220));
+            withGlow(30, 'rgba(0,170,0,0.85)');
+            circle(fx.x, fx.y, r*2); clearGlow();
+          }
+
+          // concentric rings
+          for (let k = 0; k < CAP_RINGS; k++) {
+            const off = k * 0.12;
+            const q = constrain(p - off, 0, 1);
+            const rr = lerp(fx.baseR*1.1, fx.baseR*5.5, q);
+            const a = 180 * (1 - q) * (1 - k*0.18);
+            noFill();
+            stroke(P.G[0], P.G[1], P.G[2], a);
+            strokeWeight(1.6 / currentStrokeScale());
+            withGlow(18, 'rgba(0,170,0,0.6)');
+            circle(fx.x, fx.y, rr*2);
+            clearGlow();
+          }
+
+          // starburst ticks
+          for (let s = 0; s < 16; s++) {
+            const ang = s * TWO_PI / 16;
+            const len = lerp(fx.baseR*0.6, fx.baseR*2.2, p);
+            const x0 = fx.x + Math.cos(ang) * (fx.baseR*0.9);
+            const y0 = fx.y + Math.sin(ang) * (fx.baseR*0.9);
+            const x1 = fx.x + Math.cos(ang) * (fx.baseR*0.9 + len);
+            const y1 = fx.y + Math.sin(ang) * (fx.baseR*0.9 + len);
+            stroke(P.G[0], P.G[1], P.G[2], 160*(1-p));
+            strokeWeight(1.2 / currentStrokeScale());
+            withGlow(10, 'rgba(0,170,0,0.45)');
+            line(x0,y0,x1,y1); clearGlow();
+          }
+        }
+      }
+
+      // ====== BASE CONSTRUCTION SPINNER / REMOVAL PUFF ======
+      const BUILD_MS = 2200;
+      const REMOVE_MS = 1400;
+
+      let builds = [];   // {x,y,t0, baseR}
+      let removals = []; // {x,y,t0, baseR}
+
+      function startBaseConstructionAtCell(v, h) {
+        const g = gridGeom(); const p = gridToPx1(v, h, g);
+        const baseR = Math.max(8, g.cell * 0.7);
+        builds.push({ x:p.x, y:p.y, t0: millis(), baseR });
+      }
+
+      function startBaseRemovalAtCell(v, h) {
+        const g = gridGeom(); const p = gridToPx1(v, h, g);
+        const baseR = Math.max(8, g.cell * 0.7);
+        removals.push({ x:p.x, y:p.y, t0: millis(), baseR });
+      }
+
+      function updateAndDrawBuilds() {
+        const now = millis();
+        for (let i = builds.length - 1; i >= 0; i--) {
+          const fx = builds[i]; const t = now - fx.t0;
+          if (t > BUILD_MS) { builds.splice(i,1); continue; }
+          const p = t / BUILD_MS;
+
+          // tech ring outline growing in strength
+          noFill();
+          stroke(P.G[0], P.G[1], P.G[2], lerp(60, 190, p));
+          strokeWeight(1.6 / currentStrokeScale());
+          withGlow(12, 'rgba(0,170,0,0.55)');
+          circle(fx.x, fx.y, fx.baseR*2);
+          clearGlow();
+
+          // rotating construction arcs
+          const arcCount = 5;
+          const a0 = (millis()/1000) * 1.6;
+          stroke(P.G[0], P.G[1], P.G[2], 190*(1-p*0.7));
+          strokeWeight(1.6 / currentStrokeScale());
+          noFill();
+          withGlow(10, 'rgba(0,170,0,0.6)');
+          for (let k=0;k<arcCount;k++){
+            const ang = a0 + k * (TWO_PI/arcCount);
+            arc(fx.x, fx.y, fx.baseR*2.2, fx.baseR*2.2, ang, ang+0.45);
+          }
+          clearGlow();
+
+          // tiny orbiting specks
+          noStroke(); fill(P.G[0], P.G[1], P.G[2], 180*(1-p));
+          for (let s=0;s<6;s++){
+            const a = a0*0.8 + s*TWO_PI/6;
+            const r = fx.baseR*1.3;
+            circle(fx.x + cos(a)*r, fx.y + sin(a)*r, Math.max(2, fx.baseR*0.06));
+          }
+        }
+      }
+
+      function updateAndDrawRemovals() {
+        const now = millis();
+        for (let i = removals.length - 1; i >= 0; i--) {
+          const fx = removals[i]; const t = now - fx.t0;
+          if (t > REMOVE_MS) { removals.splice(i,1); continue; }
+          const p = t / REMOVE_MS;
+
+          // collapsing ring
+          const r = lerp(fx.baseR*1.6, fx.baseR*0.4, p);
+          noFill();
+          stroke(P.G[0], P.G[1], P.G[2], 180*(1-p));
+          strokeWeight(1.8 / currentStrokeScale());
+          withGlow(14, 'rgba(0,170,0,0.6)');
+          circle(fx.x, fx.y, r*2);
+          clearGlow();
+
+          // short puff shards (like inverted small explosion)
+          for (let k=0;k<18;k++){
+            const ang = k * TWO_PI / 18;
+            const dist = (1-p) * fx.baseR * 0.9;
+            const tail = Math.max(0, fx.baseR*0.6 * (1-p));
+            const x1 = fx.x + cos(ang)*dist, y1 = fx.y + sin(ang)*dist;
+            const x0 = fx.x + cos(ang)*Math.max(0, dist-tail), y0 = fx.y + sin(ang)*Math.max(0, dist-tail);
+            stroke(P.G[0], P.G[1], P.G[2], 150*(1-p));
+            strokeWeight(1.2 / currentStrokeScale());
+            withGlow(10, 'rgba(0,170,0,0.45)');
+            line(x0,y0,x1,y1); clearGlow();
+          }
+        }
+      }
+
+      const eventHandlers = {
+        // Ship moved: supports { id/name, position:{h,v} } or flat {h,v}
+        ship_moved(p) {
+          let s = null;
+          if (p?.id != null) s = findById(ships, p.id);
+          if (!s && p?.name) s = findShipByName(p.name);
+          if (s && (p?.position || (p?.h != null && p?.v != null))) {
+            const h = p?.position?.h ?? p?.h; const v = p?.position?.v ?? p?.v;
+            if (h != null && v != null) s.position = { h, v };
+          } else if (!s && p?.v != null && p?.h != null && p?.toV != null && p?.toH != null) {
+            // fallback: move entity found at from-cell to to-cell
+            const at = findEntityAtCell("ship", p.v, p.h);
+            if (at) at.position = { h: p.toH, v: p.toV };
+          }
+        },
+        // Ship destroyed: { id/name } or { v,h }
+        ship_destroyed(p){
+          let removed = false;
+          if (p?.id != null || p?.name) {
+            const idOrName = p.id ?? p.name;
+            const before = ships.length;
+            ships = ships.filter(x => !(x?.id === idOrName || x?.name === idOrName || x?.shipName === idOrName));
+            removed = ships.length !== before;
+          } else if (p?.v != null && p?.h != null) {
+            const at = findEntityAtCell("ship", p.v, p.h);
+            if (at) {
+              ships = ships.filter(x => x !== at);
+              removed = true;
+            }
+          }
+          if (removed && p?.v != null && p?.h != null) startSmallExplosionAtCell(p.v, p.h);
+        },
+        // Planet captured: id/name/cell
+        planet_captured(p){
+          let pl = null;
+          if (p?.id != null) pl = findById(planets, p.id);
+          if (!pl && p?.name) pl = findPlanetByName(p.name);
+          if (!pl && p?.v != null && p?.h != null) pl = findEntityAtCell("planet", p.v, p.h);
+          if (pl && p?.side) {
+            pl.side = p.side;
+            if (pl?.position) startCaptureAtCell(pl.position.v, pl.position.h);
+          } else {
+            // Fallback: use provided positions directly if present
+            const pp = p?.planet?.position || p?.at || p?.to;
+            if (pp?.v != null && pp?.h != null) startCaptureAtCell(pp.v, pp.h);
+          }
+        },
+        // Base created/removed: id/name/cell
+  planet_base_created(p){ let pl = null; if (p?.id!=null) pl=findById(planets,p.id); if(!pl&&p?.name) pl=findPlanetByName(p.name); if(!pl&&p?.v!=null&&p?.h!=null) pl=findEntityAtCell("planet",p.v,p.h); if (pl) { pl.isBase = true; startBaseConstructionAtCell(pl.position.v, pl.position.h); } else { const pp = p?.planet?.position || p?.at; if (pp?.v!=null&&pp?.h!=null) startBaseConstructionAtCell(pp.v, pp.h); } },
+  planet_base_removed(p){ let pl = null; if (p?.id!=null) pl=findById(planets,p.id); if(!pl&&p?.name) pl=findPlanetByName(p.name); if(!pl&&p?.v!=null&&p?.h!=null) pl=findEntityAtCell("planet",p.v,p.h); if (pl) { pl.isBase = false; startBaseRemovalAtCell(pl.position.v, pl.position.h); } else { const pp = p?.planet?.position || p?.at; if (pp?.v!=null&&pp?.h!=null) startBaseRemovalAtCell(pp.v, pp.h); } },
+        // Planet hit → small explosion at cell if provided
+  planet_hit(p){ if (p?.v != null && p?.h != null) startSmallExplosionAtCell(p.v, p.h); },
+        // Phasers: support ids, names, or direct cells
+        phaser(p){
+          // forms: { fromShipId/toPlanetId } | { fromName/toName } | { from:{v,h}, to:{v,h} } | { fromV,fromH,toV,toH }
+          const s = (p?.fromShipId!=null ? findById(ships,p.fromShipId) : (p?.fromName? findShipByName(p.fromName): null));
+          const pl = (p?.toPlanetId!=null ? findById(planets,p.toPlanetId) : (p?.toName? findPlanetByName(p.toName): null));
+          if (s && pl && typeof firePhaserFromTo === 'function') return firePhaserFromTo(s, pl);
+          const fv = p?.from?.v ?? p?.fromV, fh = p?.from?.h ?? p?.fromH;
+          const tv = p?.to?.v ?? p?.toV,   th = p?.to?.h ?? p?.toH;
+          if (fv!=null && fh!=null && tv!=null && th!=null) firePhaserFromToCells(fv, fh, tv, th);
+        },
+        torpedo(p){
+          const s = (p?.fromShipId!=null ? findById(ships,p.fromShipId) : (p?.fromName? findShipByName(p.fromName): null));
+          const pl = (p?.toPlanetId!=null ? findById(planets,p.toPlanetId) : (p?.toName? findPlanetByName(p.toName): null));
+          if (s && pl && typeof fireTorpedoFromTo === 'function') return fireTorpedoFromTo(s, pl);
+          const fv = p?.from?.v ?? p?.fromV, fh = p?.from?.h ?? p?.fromH;
+          const tv = p?.to?.v ?? p?.toV,   th = p?.to?.h ?? p?.toH;
+          if (fv!=null && fh!=null && tv!=null && th!=null) fireTorpedoFromToCells(fv, fh, tv, th);
+        },
+        ship_hit(p){
+          // Optional flash/explosion at target cell
+          if (p?.v != null && p?.h != null) startSmallExplosionAtCell(p.v, p.h);
+        },
+        ship_hull_changed(p){
+          const s = (p?.id!=null ? findById(ships,p.id) : (p?.name? findShipByName(p.name): null));
+          if (s && typeof p?.hull === 'number') s.hull = p.hull;
+        },
+        shields_toggled(p){
+          const s = (p?.id!=null ? findById(ships,p.id) : (p?.name? findShipByName(p.name): null));
+          if (s && typeof p?.shieldsOn === 'boolean') {
+            s.shieldsOn = p.shieldsOn;
+          }
+          // Prefer explicit positions per payload forms
+          const sp = (p?.ship?.position)
+                  || (p?.shipName ? (findShipByName(p.shipName)?.position) : null)
+                  || (p?.by?.ship?.position)
+                  || (p?.at)
+                  || (s?.position)
+                  || ((p?.v!=null&&p?.h!=null) ? { v:p.v, h:p.h } : null);
+          if (sp?.v != null && sp?.h != null) startShieldRippleAtCell(sp.v, sp.h, !!p?.up ?? !!p?.shieldsOn);
+        },
+        shields_changed(p){
+          const s = (p?.id!=null ? findById(ships,p.id) : (p?.name? findShipByName(p.name): null));
+          if (s && typeof p?.shields === 'number') {
+            s.shields = p.shields;
+          }
+          const sp = (p?.ship?.position)
+                  || (p?.shipName ? (findShipByName(p.shipName)?.position) : null)
+                  || (p?.at)
+                  || (s?.position)
+                  || ((p?.v!=null&&p?.h!=null) ? { v:p.v, h:p.h } : null);
+          if (sp?.v != null && sp?.h != null) startShieldRippleAtCell(sp.v, sp.h, true);
+        },
+        // comms: { v,h } or { shipName }
+        comms(p){
+          if (p?.v != null && p?.h != null) return startCommAtCell(p.v, p.h);
+          if (p?.name) { const s = findShipByName(p.name); if (s?.position) startCommAtCell(s.position.v, s.position.h); }
+        },
+        // Shields: toggle/change → ripple at ship cell if available
+        shields_toggled_fx(p){ if (p?.v!=null&&p?.h!=null) startShieldRippleAtCell(p.v,p.h, !!p?.up); else if (p?.name){ const s = findShipByName(p.name); if (s?.position) startShieldRippleAtCell(s.position.v, s.position.h, !!p?.up); } },
+        shields_changed_fx(p){ if (p?.v!=null&&p?.h!=null) startShieldRippleAtCell(p.v,p.h,true); else if (p?.name){ const s = findShipByName(p.name); if (s?.position) startShieldRippleAtCell(s.position.v, s.position.h, true); } },
+        // nova: { v,h } or { starName }
+        nova_triggered(p){
+          if (p?.v != null && p?.h != null) return startSupernovaAtCell(p.v, p.h);
+          if (p?.name) { const st = stars.find(x => String(x?.name||"").toLowerCase() === String(p.name).toLowerCase()); if (st?.position) startSupernovaAtCell(st.position.v, st.position.h); }
+        },
+
+        __default(_payload, _type){ /* ignore unknown types */ },
+      };
+
+      // Phosphor vector palette (single color)
+  const P = { G: [0, 170, 0] };         // #0a0
+  const HUD_TEXT = [0, 170, 0];
+
+      // -------- state --------
+      let ships = [], planets = [], stars = [], blackholes = [];
+      let timestamp;
+
+        // --- Ship heading state: aim & motion ---
+        // Existing aim store (when shooting)
+      const shipAim = new Map();
+      function shipKey(s) {
+        return s?.id ?? s?.name ?? `${s?.side||'?'}:${s?.position?.h},${s?.position?.v}`;
+      }
+      // Idle scanning (Perlin-noise) config
+      const IDLE_NOISE_RATE = 0.08;   // how fast the idle heading drifts (per second)
+      const IDLE_NOISE_AMP  = 0.45;   // radians (~26°) max sway left/right
+      // Per-ship idle seeds so each ship has a stable, unique drift
+      const shipIdleSeed = new Map(); // key -> { off: number }
+      function getIdleSeed(k) {
+        let rec = shipIdleSeed.get(k);
+        if (!rec) { rec = { off: random(10000) }; shipIdleSeed.set(k, rec); }
+        return rec.off;
+      }
+        // New: motion-based heading; we remember last pixel pos & derived angle
+        // value: { lastX, lastY, angle, lastMoveAt }
+        const shipMotion = new Map();
+        const MOTION_HOLD_MS = 2500; // how long a motion-derived heading is considered "recent"
+        function updateShipMotionRecord(sh, g) {
+          if (!sh?.position) return;
+          const k = shipKey(sh);
+          const p = gridToPx1(sh.position.v, sh.position.h, g);
+          const rec = shipMotion.get(k) || { lastX: p.x, lastY: p.y, angle: null, lastMoveAt: 0 };
+          const dx = p.x - rec.lastX, dy = p.y - rec.lastY;
+          const minPix = Math.max(0.25, g.cell * 0.05); // tiny threshold to ignore jitter
+          if (Math.hypot(dx, dy) > minPix) {
+            rec.angle = Math.atan2(dy, dx); // 0 rad = +X
+            rec.lastMoveAt = millis();
+            rec.lastX = p.x; rec.lastY = p.y;
+          }
+          shipMotion.set(k, rec);
+        }
+
+      // -------- small explosion system --------
+      const SX_TOTAL_MS   = 1000;  // total duration
+      const SX_FLASH_MS   = 220;  // quick flash
+      const SX_PARTS      = 24;   // shard count
+      const SX_TEST_INTERVAL = 2000; // test every 7s
+      let smallExplosions = [];
+      let lastSXAt = 0;
+
+        // Explosion: { x,y, t0, baseR, parts:[{ang,speed,life}], killedStar?:boolean }
+        function startSmallExplosionAtEntity(entity) {
+          if (!entity?.position) return;
+          const g = gridGeom();
+          const p = gridToPx1(entity.position.v, entity.position.h, g);
+          const baseR = Math.max(6, g.cell * 0.28);
+          const parts = [];
+          for (let i=0;i<SX_PARTS;i++) parts.push({ ang: random(TWO_PI), spd: (0.9+random()*0.8)*g.cell });
+          smallExplosions.push({ x:p.x, y:p.y, t0: millis(), baseR, parts });
+        }
+
+      function smallExplosionTestTicker() {
+        if (!ENABLE_TEST_EVENTS) return;
+        const now = millis();
+        if (now - lastSXAt < SX_TEST_INTERVAL) return;
+        lastSXAt = now;
+        const pools = [];
+        if (ships?.length)   pools.push(ships);
+        if (planets?.length) pools.push(planets);
+        if (!pools.length) return;
+        const pool = random(pools);
+        const e = random(pool.filter(o=>o?.position));
+        if (e) startSmallExplosionAtEntity(e);
+      }
+
+      function updateAndDrawSmallExplosions() {
+        const now = millis();
+        for (let i = smallExplosions.length-1; i>=0; i--) {
+          const sx = smallExplosions[i];
+          const t = now - sx.t0;
+          if (t > SX_TOTAL_MS) { smallExplosions.splice(i,1); continue; }
+          const pFlash = constrain(t / SX_FLASH_MS, 0, 1);
+          const pAll   = constrain(t / SX_TOTAL_MS, 0, 1);
+
+          // 1) tiny flash
+          if (t <= SX_FLASH_MS) {
+            noStroke();
+            fill(P.G[0], P.G[1], P.G[2], 200 * (1 - pFlash));
+            withGlow(20, 'rgba(0,170,0,0.8)');
+            circle(sx.x, sx.y, lerp(sx.baseR*0.6, sx.baseR*1.8, pFlash)*2);
+            clearGlow();
+          }
+
+          // 2) quick ring
+          noFill();
+          stroke(P.G[0], P.G[1], P.G[2], 180 * (1 - pAll));
+          strokeWeight(1.6 / currentStrokeScale());
+          withGlow(14, 'rgba(0,170,0,0.55)');
+          circle(sx.x, sx.y, lerp(sx.baseR*0.9, sx.baseR*3.0, pAll)*2);
+          clearGlow();
+
+          // 3) shard rays
+          for (let k=0;k<sx.parts.length;k++){
+            const pr = sx.parts[k];
+            const dist = pr.spd * (t/1000) * 0.7;
+            const tail = dist * 0.35;
+            const x1 = sx.x + cos(pr.ang)*dist,  y1 = sx.y + sin(pr.ang)*dist;
+            const x0 = sx.x + cos(pr.ang)*max(0, dist-tail), y0 = sx.y + sin(pr.ang)*max(0, dist-tail);
+            stroke(P.G[0], P.G[1], P.G[2], 160 * (1 - pAll));
+            strokeWeight(1.2 / currentStrokeScale());
+            withGlow(10, 'rgba(0,170,0,0.45)');
+            line(x0,y0,x1,y1);
+            clearGlow();
+          }
+
+          // 4) very short haze
+          noStroke();
+          fill(P.G[0], P.G[1], P.G[2], 40 * (1 - pAll));
+          withGlow(18, 'rgba(0,170,0,0.22)');
+          circle(sx.x, sx.y, lerp(sx.baseR*1.2, sx.baseR*2.2, pAll)*2);
+          clearGlow();
+        }
+      }
+
+      // -------- supernova system --------
+      const SN_TOTAL_MS    = 3200;     // whole sequence length
+      const SN_FLASH_MS    = 220;      // blinding initial flash
+      const SN_RINGS_MS    = 1900;     // main shock rings phase
+      const SN_HAZE_MS     = 2600;     // lingering haze fade
+      const SN_PARTICLES   = 140;      // particle rays
+      const SN_RING_COUNT  = 3;        // number of concentric shock rings
+      const SN_TEST_INTERVAL = 12000;  // test: every 12s
+      let supernovas = [];             // active supernovas
+      let lastSupernovaAt = 0;
+
+        // Supernova: { x, y, t0, baseR, parts:[{ang,speed,life}], killedStar?:boolean }
+        function startSupernovaAtStar(star) {
+          if (!star?.position) return;
+          const g = gridGeom(); const p = gridToPx1(star.position.v, star.position.h, g);
+          const baseR = Math.max(6, g.cell * 0.35); // reference radius
+          // seed particles
+          const parts = [];
+          for (let i = 0; i < SN_PARTICLES; i++) {
+            const ang = random(TWO_PI);
+            // slightly biased speeds so some rays are longer
+            const speed = (0.9 + random() * 1.6) * g.cell; // px per sec scalar
+            const life = 0.7 + random() * 0.6;             // portion of TOTAL it remains bright
+            parts.push({ ang, speed, life });
+          }
+          supernovas.push({ x: p.x, y: p.y, t0: millis(), baseR, parts });
+        }
+
+      function supernovaTestTicker() {
+        if (!ENABLE_TEST_EVENTS) return;
+        const now = millis();
+        if (now - lastSupernovaAt < SN_TEST_INTERVAL) return;
+        lastSupernovaAt = now;
+        if (!stars.length) return;
+        const s = random(stars.filter(st => st?.position));
+        if (s) startSupernovaAtStar(s);
+      }
+
+      function updateAndDrawSupernovas() {
+        const now = millis();
+        for (let i = supernovas.length - 1; i >= 0; i--) {
+          const sn = supernovas[i];
+          const t = now - sn.t0;
+          if (t > SN_TOTAL_MS) { supernovas.splice(i,1); continue; }
+
+          // normalized phases
+          const pFlash = constrain(t / SN_FLASH_MS, 0, 1);
+          const pRings = constrain((t - SN_FLASH_MS) / SN_RINGS_MS, 0, 1);
+          const pHaze  = constrain((t - SN_FLASH_MS) / SN_HAZE_MS, 0, 1);
+
+          // 1) blinding flash (very brief)
+          if (t <= SN_FLASH_MS) {
+            noStroke();
+            // flash grows quickly then fades within FLASH_MS
+            const r = lerp(sn.baseR * 0.6, sn.baseR * 3.2, pFlash);
+            fill(P.G[0], P.G[1], P.G[2], 200 * (1 - pFlash));
+            withGlow(40, 'rgba(0,170,0,0.85)');
+            circle(sn.x, sn.y, r * 2);
+            clearGlow();
+          }
+
+          // 2) shock rings (multiple)
+          if (t > SN_FLASH_MS) {
+            const maxRingR = sn.baseR * 8.0;
+            for (let rIdx = 0; rIdx < SN_RING_COUNT; rIdx++) {
+              const offset = rIdx * 0.12;                 // stagger starts
+              const pr = constrain(pRings - offset, 0, 1);
+              if (pr <= 0) continue;
+              const ringR = lerp(sn.baseR * 1.1, maxRingR, pr);
+              const alpha = 180 * (1 - pr) * (1 - rIdx * 0.22); // outer rings fade more
+              noFill();
+              stroke(P.G[0], P.G[1], P.G[2], alpha);
+              strokeWeight(1.8 / currentStrokeScale());
+              withGlow(22, 'rgba(0,170,0,0.6)');
+              circle(sn.x, sn.y, ringR * 2);
+              clearGlow();
+            }
+          }
+
+          // 3) particle rays (travel out with soft tails)
+          {
+            const lifeMs = SN_TOTAL_MS * 1.0;
+            for (let k = 0; k < sn.parts.length; k++) {
+              const prt = sn.parts[k];
+              const lifeFrac = min(1, t / (lifeMs * prt.life));
+              const dist = (prt.speed * (t/1000)) * (0.65 + 0.35 * lifeFrac);
+              const x1 = sn.x + cos(prt.ang) * dist;
+              const y1 = sn.y + sin(prt.ang) * dist;
+              const tail = dist * 0.22; // tail length
+              const x0 = sn.x + cos(prt.ang) * max(0, dist - tail);
+              const y0 = sn.y + sin(prt.ang) * max(0, dist - tail);
+              const a = 190 * (1 - lifeFrac);
+              stroke(P.G[0], P.G[1], P.G[2], a);
+              strokeWeight(1.3 / currentStrokeScale());
+              withGlow(14, 'rgba(0,170,0,0.55)');
+              line(x0, y0, x1, y1);
+              clearGlow();
+            }
+          }
+
+          // 4) lingering haze
+          if (t > SN_FLASH_MS) {
+            const haze = 60 * (1 - pHaze);
+            if (haze > 2) {
+              noStroke();
+              fill(P.G[0], P.G[1], P.G[2], haze);
+              withGlow(28, 'rgba(0,170,0,0.25)');
+              circle(sn.x, sn.y, lerp(sn.baseR * 2.5, sn.baseR * 6.5, pHaze));
+              clearGlow();
+            }
+          }
+        }
+      }
+
+      // -------- communication (radar) system --------
+      const COMM_PULSE_MS       = 900;     // time for one ring to expand
+      const COMM_PULSES         = 3;       // number of rings per communication
+      const COMM_SPACING_MS     = 460;     // delay between ring starts
+      const COMM_TEST_INTERVAL  = 9000;    // test: every 9s
+      const COMM_MAX_RADIUS_CELLS = 6;     // how far the largest ring travels (in cells)
+      let comms = [];                      // active comm events
+      let lastCommAt = 0;
+      // Comm event: { x, y, t0, maxR }
+      function startCommAtShip(ship) {
+        if (!ship?.position) return;
+        const g = gridGeom();
+        const p = gridToPx1(ship.position.v, ship.position.h, g);
+        const maxR = Math.max(g.cell * COMM_MAX_RADIUS_CELLS, 24);
+        comms.push({ x: p.x, y: p.y, t0: millis(), maxR });
+      }
+      function commTestTicker() {
+        if (!ENABLE_TEST_EVENTS) return;
+        const now = millis();
+        if (now - lastCommAt < COMM_TEST_INTERVAL) return;
+        lastCommAt = now;
+        if (!ships?.length) return;
+        const s = random(ships.filter(sh => sh?.position));
+        if (s) startCommAtShip(s);
+      }
+      function updateAndDrawComms() {
+        const now = millis();
+        for (let i = comms.length - 1; i >= 0; i--) {
+          const ev = comms[i];
+          // total lifetime ends when last pulse finishes
+          const totalMs = COMM_PULSE_MS + COMM_SPACING_MS * (COMM_PULSES - 1);
+          const age = now - ev.t0;
+          if (age > totalMs) { comms.splice(i,1); continue; }
+
+          // draw each pulse
+          for (let k = 0; k < COMM_PULSES; k++) {
+            const startK = k * COMM_SPACING_MS;
+            const t = age - startK;
+            if (t <= 0 || t >= COMM_PULSE_MS) continue;
+            const p = t / COMM_PULSE_MS; // 0..1 for this ring
+            // Slight ease for smoother expansion
+            const ease = (p < 0.5) ? 4*p*p*p : 1 - Math.pow(-2*p+2,3)/2;
+            const r = lerp(Math.max(6, ev.maxR * 0.12), ev.maxR, ease);
+            const alpha = 180 * (1 - p); // fade as it grows
+
+            noFill();
+            stroke(P.G[0], P.G[1], P.G[2], alpha);
+            strokeWeight(1.4 / currentStrokeScale());
+            withGlow(14, 'rgba(0,170,0,0.5)');
+            circle(ev.x, ev.y, r * 2);
+            clearGlow();
+          }
+        }
+      }
+
+      // --- HUD: Empire/Federation/Neutral stats ---
+      function countBySide() {
+        const norm = s => (s || "").toUpperCase();
+        const isEmp = s => norm(s).includes("EMPIRE") || norm(s).includes("KLINGON");
+        const isFed = s => norm(s).includes("FED");
+        const isNeu = s => norm(s).includes("NEUTRAL");
+
+        // Ships
+        let shipFed = 0, shipEmp = 0;
+        for (let i = 0; i < ships.length; i++) {
+          const side = ships[i]?.side;
+          if (isFed(side)) shipFed++;
+          else if (isEmp(side)) shipEmp++;
+        }
+
+        // Planets/Bases
+        let plFed = 0, baseFed = 0, plEmp = 0, baseEmp = 0, plNeu = 0;
+        for (let i = 0; i < planets.length; i++) {
+          const p = planets[i];
+          const side = p?.side;
+          if (!side) continue;
+          if (isFed(side)) {
+            if (p.isBase) baseFed++; else plFed++;
+          } else if (isEmp(side)) {
+            if (p.isBase) baseEmp++; else plEmp++;
+          } else if (isNeu(side)) {
+            // show neutral planets (bases unlikely; if present, we still count as planets)
+            if (!p.isBase) plNeu++;
+          }
+        }
+        return { shipFed, shipEmp, plFed, baseFed, plEmp, baseEmp, plNeu };
+      }
+
+      // HUD palette (Battlezone-style uses red; world stays green)
+  const HUD_MODE = "battlezone"; // "battlezone" | "panel"
+  const HUD_TOP_FONT = 24;                      // 2x larger HUD font
+      const HUD_GREEN_GLOW = 'rgba(0,170,0,0.45)';  // green glow for center guide
+      const HUD_BZ = [255, 64, 64];                 // red lines/text
+      const HUD_BZ_GLOW = 'rgba(255,64,64,0.45)';   // red glow
+
+      // helper: current grid center (int) for HUD readout
+      function currentViewCenter() {
+        if (isZoomActive()) return { h: Math.round(zoomCenter.h), v: Math.round(zoomCenter.v) };
+        return { h: Math.round(COLS/2), v: Math.round(ROWS/2) };
+      }
+
+      function drawHUDStatsPanel(g) {
+        const stats = countBySide();
+
+        const padX = 12, padY = 10, lineH = 16;
+        const x = 12;                     // screen-space (not clipped)
+        const y = 12;
+
+        // Build lines
+        const lines = [
+          `FEDERATION  — Ships ${stats.shipFed}   Planets ${stats.plFed}   Bases ${stats.baseFed}`,
+          `EMPIRE      — Ships ${stats.shipEmp}   Planets ${stats.plEmp}   Bases ${stats.baseEmp}`,
+          `NEUTRAL     — Planets ${stats.plNeu}`,
+        ];
+
+        // Measure panel width
+        push();
+        textSize(12);
+        let w = 0;
+        for (const s of lines) w = Math.max(w, textWidth(s));
+        const panelW = Math.ceil(w) + padX * 2;
+        const panelH = padY * 2 + lineH * lines.length;
+
+        // Panel background + glow border
+        noStroke();
+        fill(0, 0, 0, 90); // subtle dark bg
+        rect(x, y, panelW, panelH, 8);
+        // Glow border
+        noFill();
+        stroke(...P.G, 120);
+        strokeWeight(1.2);
+        withGlow(14, 'rgba(0,170,0,0.35)');
+        rect(x, y, panelW, panelH, 8);
+        clearGlow();
+
+        // Text
+        noStroke();
+        fill(...HUD_TEXT);
+        let ty = y + padY + 2;
+        for (const s of lines) { text(s, x + padX, ty); ty += lineH; }
+        pop();
+      }
+
+      // --- Battlezone-style HUD (vector frame + crosshair + top readouts) ---
+      function drawHUDStatsBattlezone(g) {
+  const stats = countBySide();
+  const ctxScale = 1 / currentStrokeScale();
+  const HUDC = HUD_BZ, HUDG = HUD_BZ_GLOW;
+
+  // Frame corners (vector bars)
+  push();
+  noFill();
+  stroke(HUDC[0], HUDC[1], HUDC[2], 200);
+  strokeWeight(1.2 * ctxScale);
+  withGlow(10, HUDG);
+        const m = 10; // inset
+        const L = 38; // bar length
+        // TL
+        line(m, m+L, m, m); line(m, m, m+L, m);
+        // TR
+        line(width-m, m+L, width-m, m); line(width-m, m, width-m-L, m);
+        // BL
+        line(m, height-m-L, m, height-m); line(m, height-m, m+L, height-m);
+        // BR
+        line(width-m, height-m-L, width-m, height-m); line(width-m, height-m, width-m-L, height-m);
+        clearGlow();
+        pop();
+
+  // Center reticle + crosshair
+    const cx = width * 0.5, cy = height * 0.5;
+    push();
+    noFill();
+    stroke(HUDC[0], HUDC[1], HUDC[2], 220);           // keep center guide GREEN
+    strokeWeight(1.3 * ctxScale);
+    withGlow(12, HUD_GREEN_GLOW);
+    // crosshair
+    line(cx - 52, cy, cx - 10, cy);
+    line(cx + 10, cy, cx + 52, cy);
+    line(cx, cy - 52, cx, cy - 10);
+    line(cx, cy + 10, cy + 52);
+    // small reticle diamond
+    beginShape();
+      vertex(cx, cy - 8); vertex(cx + 8, cy);
+      vertex(cx, cy + 8); vertex(cx - 8, cy);
+    endShape(CLOSE);
+    clearGlow();
+    pop();
+  push();
+  noFill();
+  stroke(HUDC[0], HUDC[1], HUDC[2], 220);
+  strokeWeight(1.3 * ctxScale);
+  withGlow(12, HUDG);
+        // crosshair
+        line(cx - 52, cy, cx - 10, cy);
+        line(cx + 10, cy, cx + 52, cy);
+        line(cx, cy - 52, cx, cy - 10);
+        line(cx, cy + 10, cx, cy + 52);
+        // small reticle diamond
+        beginShape();
+          vertex(cx, cy - 8); vertex(cx + 8, cy);
+          vertex(cx, cy + 8); vertex(cx - 8, cy);
+        endShape(CLOSE);
+        clearGlow();
+        pop();
+
+        // Top readouts (text only, no boxes)
+        const leftX = 16, rightX = width - 16;
+        const midX = width * 0.5;
+        const yTop = 12;
+
+  // Declare variables once at the top to avoid redeclaration errors
+  let fedStr, fedW, empStr, empW, neuStr, neuW, vc, coordStr, yCoord, bottomStr, yBottom;
+
+  // Left: FED
+  fedStr = `FED  S:${stats.shipFed}  P:${stats.plFed}  B:${stats.baseFed}`;
+  push();
+  textSize(HUD_TOP_FONT);
+  fedW = textWidth(fedStr);
+  noStroke(); fill(HUDC);
+  textAlign(LEFT, TOP);
+  text(fedStr, leftX, yTop);
+  pop();
+
+  // Right: EMP
+  empStr = `EMP  S:${stats.shipEmp}  P:${stats.plEmp}  B:${stats.baseEmp}`;
+  push();
+  textSize(HUD_TOP_FONT);
+  empW = textWidth(empStr);
+  noStroke(); fill(HUDC);
+  textAlign(LEFT, TOP);
+  text(empStr, rightX - empW, yTop);
+  pop();
+
+  // Middle: NEUTRAL PLANETS
+  neuStr = `NEUTRAL  P:${stats.plNeu}`;
+  push();
+  textSize(HUD_TOP_FONT);
+  neuW = textWidth(neuStr);
+  noStroke(); fill(HUDC);
+  textAlign(CENTER, TOP);
+  text(neuStr, midX, yTop);
+  pop();
+
+  // Very top center: current view coordinates (no "CENTER"; show [row,col])
+  vc = currentViewCenter();
+  coordStr = `[${vc.v},${vc.h}]`;
+  push();
+  textSize(HUD_TOP_FONT);
+  yCoord = yTop - 6; // just above the top line
+  noStroke(); fill(HUDC);
+  textAlign(CENTER, BOTTOM);
+  text(coordStr, midX, yCoord);
+  // tiny tick mark under the coord readout
+  stroke(HUDC[0], HUDC[1], HUDC[2], 200);
+  strokeWeight(1.0 * ctxScale);
+  withGlow(6, HUDG);
+  line(midX - 12, yCoord + 3, midX + 12, yCoord + 3);
+  clearGlow();
+  pop();
+
+  // Bottom center: mirrored coordinates [row,col]
+  bottomStr = `[${vc.v},${vc.h}]`;
+  yBottom = height - 22; // just above the footer
+  push();
+  textSize(HUD_TOP_FONT);
+  noStroke(); fill(HUDC);
+  textAlign(CENTER, BASELINE);
+  text(bottomStr, midX, yBottom);
+  // small tick above the text
+  stroke(HUDC[0], HUDC[1], HUDC[2], 200);
+  strokeWeight(1.0 * ctxScale);
+  withGlow(6, HUDG);
+  line(midX - 12, yBottom - 10, midX + 12, yBottom - 10);
+  clearGlow();
+  pop();
+
+    // (removed duplicate legacy block)
+      }
+
+      // -------- dock effect system --------
+      const DOCK_ANIM_MS = 2000;       // 2s animation
+      const DOCK_TEST_INTERVAL = 5000; // run every 5s (test)
+      let docks = [];                  // active dock animations
+      let lastDockAt = 0;
+      // Dock: { x, y, rBase, t0 }
+      function startDockAtPlanet(planet) {
+        if (!planet?.position) return;
+        const g = gridGeom(); const p = gridToPx1(planet.position.v, planet.position.h, g);
+        const r = Math.max(6, g.cell * 0.36); // base radius reference
+        docks.push({ x: p.x, y: p.y, rBase: r, t0: millis() });
+      }
+      function dockTestTicker() {
+        if (!ENABLE_TEST_EVENTS) return;
+        const now = millis();
+        if (now - lastDockAt < DOCK_TEST_INTERVAL) return;
+        lastDockAt = now;
+        if (!planets.length) return;
+        const candidates = planets.filter(pl => pl?.position);
+        if (!candidates.length) return;
+        startDockAtPlanet(random(candidates));
+      }
+      function updateAndDrawDocks() {
+        const now = millis();
+        for (let i = docks.length - 1; i >= 0; i--) {
+          const d = docks[i];
+          const t = (now - d.t0) / DOCK_ANIM_MS; // 0..1
+          if (t >= 1) { docks.splice(i,1); continue; }
+          const ease = (t<0.5)?4*t*t*t:1-Math.pow(-2*t+2,3)/2;
+          const rPulse = d.rBase * (0.8 + 0.9 * ease);    // expanding pulse
+          const alpha = 200 * (1 - t);                    // fade out
+
+          // 1) Pulsing ring
+          noFill();
+          stroke(P.G[0], P.G[1], P.G[2], alpha);
+          strokeWeight(1.6 / currentStrokeScale());
+          withGlow(16, 'rgba(0,170,0,0.55)');
+          circle(d.x, d.y, rPulse * 2);
+          clearGlow();
+
+          // 2) Rotating brackets (four corners)
+          const a = t * TWO_PI * 0.75; // slow rotation
+          const len = d.rBase * 0.65;
+          const gap = d.rBase * 0.35;
+          stroke(P.G[0], P.G[1], P.G[2], alpha);
+          strokeWeight(2 / currentStrokeScale());
+          withGlow(10, 'rgba(0,170,0,0.45)');
+          for (let k = 0; k < 4; k++) {
+            const ang = a + k * HALF_PI;
+            const cx = d.x + Math.cos(ang) * (gap + len/2);
+            const cy = d.y + Math.sin(ang) * (gap + len/2);
+            // draw a small right-angle bracket centered at (cx,cy), oriented tangentially
+            push();
+            translate(cx, cy);
+            rotate(ang + HALF_PI);
+            line(-len/2, 0, len/2, 0);
+            line(len/2, 0, len/2, -len/3);
+            pop();
+          }
+          clearGlow();
+
+          // 3) Guidance line: brief inward sweep
+          if (t < 0.6) {
+            const sweep = d.rBase * (1.6 - 1.2 * ease);
+            const ang2 = a + QUARTER_PI; // offset angle
+            const sx = d.x + Math.cos(ang2) * (sweep);
+            const sy = d.y + Math.sin(ang2) * (sweep);
+            stroke(P.G[0], P.G[1], P.G[2], 160 * (1 - t/0.6));
+            strokeWeight(1.4 / currentStrokeScale());
+            withGlow(10, 'rgba(0,170,0,0.4)');
+            line(sx, sy, d.x, d.y);
+            clearGlow();
+          }
+        }
+      }
+
+      // -------- phaser test system --------
+      const PHASER_DRAW_MS = 200;            // 0.5s to draw the beam
+      const PHASER_HOLD_MS = 300;           // hold the full beam for 1s
+      const PHASER_FIRE_INTERVAL = 3000;     // try every 8s (like torpedoes)
+      const PHASER_MAX_SECTOR_DIST = 10;     // same distance rule
+      let phasers = []; let lastPhaserAt = 0;
+
+      // -------- torpedo test system --------
+      const TORPEDO_TRAVEL_MS = 2500;   // ~2.5s travel (slow)
+      const TORPEDO_FIRE_INTERVAL = 2000; // fire attempt every 8s
+      const TORPEDO_MAX_SECTOR_DIST = 10; // max grid distance (in cells)
+
+      let torpedoes = []; // active torpedoes
+      let lastTorpedoAt = 0;
+
+      // Torpedo object: { startPx:{x,y}, endPx:{x,y}, t0, duration, trail:[] , exploded:false, explosionT:0 }
+      function fireTorpedoFromTo(shipObj, planetObj) {
+        if (!shipObj?.position || !planetObj?.position) return;
+        const g = gridGeom();
+        const start = gridToPx1(shipObj.position.v, shipObj.position.h, g);
+        const end   = gridToPx1(planetObj.position.v, planetObj.position.h, g);
+        // Record a temporary aim so the ship rotates toward its target
+        const dx = end.x - start.x;
+        const dy = end.y - start.y;
+        const aim = Math.atan2(dy, dx);          // 0 rad = +X
+        const now = millis();
+        const key = shipKey(shipObj);
+        shipAim.set(key, { angle: aim, until: now + TORPEDO_TRAVEL_MS + 400 });
+
+        torpedoes.push({
+          start, end,
+          t0: now,
+          duration: TORPEDO_TRAVEL_MS,
+          trail: [], // store last few positions for trail
+          exploded: false,
+          explosionT: 0,
+        });
+      }
+
+      // ---- PHASERS ----
+      // Phaser object: { start:{x,y}, end:{x,y}, t0 }
+      function firePhaserFromTo(shipObj, planetObj) {
+        if (!shipObj?.position || !planetObj?.position) return;
+        const g = gridGeom();
+        const start = gridToPx1(shipObj.position.v, shipObj.position.h, g);
+        const end   = gridToPx1(planetObj.position.v, planetObj.position.h, g);
+        const dx = end.x - start.x, dy = end.y - start.y;
+        const aim = Math.atan2(dy, dx);
+        const now = millis();
+        shipAim.set(shipKey(shipObj), { angle: aim, until: now + PHASER_DRAW_MS + PHASER_HOLD_MS + 200 });
+        phasers.push({ start, end, t0: now });
+      }
+
+      function tryFireRandomPhaser() {
+        if (!ships.length || !planets.length) return;
+        const s = random(ships);
+        function inRange(a,b){ return Math.max(Math.abs(a.position.v - b.position.v), Math.abs(a.position.h - b.position.h)) <= PHASER_MAX_SECTOR_DIST; }
+        const nearby = planets.filter(p => p?.position && s?.position && inRange(s,p));
+        if (!nearby.length) return;
+        const p = random(nearby);
+        firePhaserFromTo(s,p);
+      }
+
+      function phaserTestTicker() {
+        if (!ENABLE_TEST_EVENTS) return;
+        const now = millis();
+        if (now - lastPhaserAt >= PHASER_FIRE_INTERVAL) {
+          lastPhaserAt = now;
+          tryFireRandomPhaser();
+        }
+      }
+
+      function updateAndDrawPhasers() {
+        const now = millis();
+        for (let i = phasers.length - 1; i >= 0; i--) {
+          const ph = phasers[i];
+          const dt = now - ph.t0;
+          const drawEnd = PHASER_DRAW_MS;
+          const endTime = PHASER_DRAW_MS + PHASER_HOLD_MS;
+
+          // compute beam head progress 0..1 during draw phase
+          const prog = constrain(dt / drawEnd, 0, 1);
+          const x0 = ph.start.x, y0 = ph.start.y;
+          const x1 = ph.end.x,   y1 = ph.end.y;
+          const hx = lerp(x0, x1, prog), hy = lerp(y0, y1, prog);
+
+          // draw beam
+          push();
+          // slight flicker while holding
+          const flicker = (dt > drawEnd) ? (0.9 + 0.1 * noise(now * 0.01)) : 1.0;
+          stroke(P.G[0], P.G[1], P.G[2], 220 * flicker);
+          strokeWeight(1.0 / currentStrokeScale());
+          withGlow(20, 'rgba(0,170,0,0.8)');
+          if (dt <= drawEnd) {
+            // progressive beam
+            line(x0, y0, hx, hy);
+          } else if (dt <= endTime) {
+            // full beam held
+            line(x0, y0, x1, y1);
+            // tiny sparkle at the hit point
+            noFill(); stroke(P.G[0], P.G[1], P.G[2], 200);
+            strokeWeight(1.4 / currentStrokeScale());
+            const r = 4 + 2 * noise(now * 0.02);
+            circle(x1, y1, r);
+          }
+          clearGlow();
+          pop();
+
+          // remove after hold
+          if (dt > endTime) {
+            phasers.splice(i,1);
+          }
+        }
+      }
+
+      // Convenience: pick random ship -> planet within distance (grid cells)
+      function tryFireRandomTorpedo() {
+        if (!ships.length || !planets.length) return;
+        // pick random ship
+        const s = random(ships);
+        // select candidate planets within sector distance
+        function inRange(a,b){ return Math.max(Math.abs(a.position.v - b.position.v), Math.abs(a.position.h - b.position.h)) <= TORPEDO_MAX_SECTOR_DIST; }
+        const nearby = planets.filter(p => p?.position && s?.position && inRange(s,p));
+        if (!nearby.length) return;
+        const p = random(nearby);
+        fireTorpedoFromTo(s,p);
+      }
+
+      // Call this every frame to maybe spawn (test) automatically
+      function torpedoTestTicker() {
+        if (!ENABLE_TEST_EVENTS) return;
+        const now = millis();
+        if (now - lastTorpedoAt >= TORPEDO_FIRE_INTERVAL) {
+          lastTorpedoAt = now;
+          tryFireRandomTorpedo();
+        }
+      }
+
+      // Update & draw torpedoes. Call this from draw() after world is drawn (so torps sit on top).
+      function updateAndDrawTorpedoes() {
+        const now = millis();
+        const g = gridGeom();
+        // update list (mutate in place)
+        for (let i = torpedoes.length - 1; i >= 0; i--) {
+          const t = torpedoes[i];
+          const progress = constrain((now - t.t0) / t.duration, 0, 1);
+          // ease in/out for nicer motion
+          const p =  (progress<0.5) ? 4*progress*progress*progress : 1 - Math.pow(-2*progress+2,3)/2;
+          const x = lerp(t.start.x, t.end.x, p);
+          const y = lerp(t.start.y, t.end.y, p);
+          // push to trail
+          t.trail.push({ x, y, t: now });
+          if (t.trail.length > 10) t.trail.shift();
+
+          // draw trail
+          push();
+          noFill();
+          stroke(P.G[0], P.G[1], P.G[2], 120);
+          strokeWeight(2 / currentStrokeScale());
+          withGlow(10, 'rgba(0,170,0,0.45)');
+          beginShape();
+          for (let j = 0; j < t.trail.length; j++) vertex(t.trail[j].x, t.trail[j].y);
+          endShape();
+          clearGlow();
+
+          // draw torpedo head
+          noStroke(); fill(P.G[0], P.G[1], P.G[2]);
+          withGlow(14, 'rgba(0,170,0,0.9)');
+          circle(x, y, Math.max(4, g.cell * 0.12));
+          clearGlow();
+          pop();
+
+          // arrival
+          if (progress >= 1 && !t.exploded) {
+            t.exploded = true;
+            t.explosionT = now;
+          }
+          // keep explosion visible briefly, then remove
+          if (t.exploded && now - t.explosionT > 450) {
+            torpedoes.splice(i,1);
+          } else if (t.exploded) {
+            // render small expanding ring
+            const et = (now - t.explosionT) / 450;
+            push();
+            noFill();
+            stroke(P.G[0], P.G[1], P.G[2], (1-et)*220);
+            strokeWeight(1.6 / currentStrokeScale());
+            withGlow(18, 'rgba(0,170,0,0.85)');
+            circle(t.end.x, t.end.y, lerp(6, g.cell * 0.9, et));
+            clearGlow();
+            pop();
+          }
+        }
+      }
+
+  // -------- animation params --------
+  const STAR_TWINKLE_SPEED = 0.0007;   // slower twinkle
+  const STAR_TWINKLE_AMPL  = 0.15;     // +/- size/alpha
+  const FED_BASE_PULSE_SPEED = 0.0008; // slower base pulse
+  const FED_BASE_PULSE_AMPL  = 0.06;   // +/- radius
+  const EMPIRE_BASE_SPIN_SPEED = 0.25; // bases spin faster (rad/s)
+  const EMPIRE_PLANET_SPIN_SPEED = 0.12; // non-base Empire planets spin subtly (rad/s)
+  // Fancy Fed base (repurposed from old BH effect)
+  const FED_BASE_RING_ALPHA = 160;
+  const FED_BASE_SPECKS = 5;
+  const FED_BASE_ARC_THICK = 1.6;
+  const FED_BASE_RING_THICK = 1.6;
+  const FED_BASE_GLOW = 'rgba(0,170,0,0.6)';
+  const FED_BASE_ARC_SPEED = 0.5;     // rad/s
+  // Black hole (VOID variant)
+  const BH_MIN_PX = 5;                // tight/small
+  // Void-style params (no ring/emblem; faint inward streaks only)
+  const BH_V_SPIN_SPEED   = 1.8;      // 2x faster spin (rad/s)
+  const BH_V_SPOKES       = 36;       // number of faint inward streaks
+  const BH_V_SEGMENTS     = 6;        // segments per spoke (for fade)
+  const BH_V_ALPHA_OUT    = 120;      // alpha at the outer end
+  const BH_V_ALPHA_IN     = 20;       // alpha near the core
+  const BH_V_JITTER       = 0.22;     // angular jitter of spokes
+  const BH_V_GLOW         = 'rgba(0,170,0,0.35)'; // very subtle glow on streaks
+  // Per-star random phase to keep twinkle coherent per star
+  const starPhase = new Map(); // key: star index -> phase in [0, 2π)
+  function getStarPhase(i){ if(!starPhase.has(i)) starPhase.set(i, random(TWO_PI)); return starPhase.get(i); }
+
+      // -------- fetch (unchanged) --------
+      async function refresh() {
+        try {
+          const [shipsRes, planetsRes, starsRes, blackholesRes] = await Promise.all([
+            fetch(API_BASE + ENDPOINTS.ships, { cache: "no-store" }),
+            fetch(API_BASE + ENDPOINTS.planets, { cache: "no-store" }),
+            fetch(API_BASE + ENDPOINTS.stars, { cache: "no-store" }),
+            fetch(API_BASE + ENDPOINTS.blackholes, { cache: "no-store" }),
+          ]);
+
+          if (!shipsRes.ok || !planetsRes.ok || !starsRes.ok || !blackholesRes.ok) {
+            throw new Error(
+              `HTTP ${shipsRes.status}/${planetsRes.status}/${starsRes.status}/${blackholesRes.status}`
+            );
+          }
+
+          [ships, planets, stars, blackholes] = await Promise.all([
+            shipsRes.json(),
+            planetsRes.json(),
+            starsRes.json(),
+            blackholesRes.json(),
+          ]);
+
+          timestamp = Date.now();
+        } catch (e) {
+          console.log("fetch failed:", e);
+          // keep previous state; timestamp unchanged so "connecting..." persists
+        }
+      }
+
+      // Chain timeouts to avoid setInterval drift bunching
+      function schedule() {
+        setTimeout(async () => { await refresh(); schedule(); }, POLL_MS);
+      }
+
+      // -------- grid helpers (1-based indexing) --------
+      function gridGeom() {
+        const innerW = Math.max(0, width - GRID_PAD * 2);
+        const innerH = Math.max(0, height - GRID_PAD * 2);
+        const cell = Math.max(1, Math.floor(Math.min(innerW / COLS, innerH / ROWS)));
+        const gridW = cell * COLS;
+        const gridH = cell * ROWS;
+        const offsetX = (width  - gridW) / 2;
+        const offsetY = (height - gridH) / 2;
+        return { cell, offsetX, offsetY, gridW, gridH };
+      }
+
+      // Center of a 1-based cell: (h - 0.5, v - 0.5)
+      function gridToPx1(v1, h1, g) {
+        return {
+          x: g.offsetX + (h1 - 0.5) * g.cell,
+          y: g.offsetY + (v1 - 0.5) * g.cell,
+        };
+      }
+
+      // Clip drawing to the grid rect so labels/markers can't spill
+      function beginGridClip(g) {
+        push();
+        const ctx = drawingContext;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(g.offsetX, g.offsetY, g.gridW, g.gridH);
+        ctx.clip();
+      }
+      function endGridClip() {
+        const ctx = drawingContext;
+        ctx.restore();
+        pop();
+      }
+
+      // Keep label text inside grid area (no bounds checks on data positions)
+      function labelInside(textStr, x, y, g, pad = 6) {
+        const lx = Math.min(Math.max(x, g.offsetX + pad), g.offsetX + g.gridW - pad);
+        const ly = Math.min(Math.max(y, g.offsetY + pad), g.offsetY + g.gridH - pad);
+        text(textStr, lx, ly);
+      }
+      // During zoom we avoid clamping (we're in transformed space)
+      function labelNoClamp(textStr, x, y) { text(textStr, x, y); }
+
+      // -------- vector helpers (display-only) --------
+      function withGlow(glow = 10, color = 'rgba(0,170,0,0.7)') {
+        const ctx = drawingContext;
+        ctx.shadowBlur = glow;
+        ctx.shadowColor = color;
+      }
+      function clearGlow() {
+        const ctx = drawingContext;
+        ctx.shadowBlur = 0;
+        ctx.shadowColor = 'transparent';
+      }
+
+      // --- ultra-subtle phosphor glow behind the grid ---
+      function drawGridBackgroundGlow(g) {
+        // Very light green haze with soft shadow; stays inside the grid rect.
+        // Keep it before world draw so ships/planets sit on top of it.
+        push();
+        // soft glow
+  withGlow(22, 'rgba(0,170,0,0.22)'); // #0a0, very light
+        noStroke();
+        // ultra-low fill so it’s barely perceptible
+        fill(0, 170, 0, 10);                // ~4% opacity
+        rect(g.offsetX, g.offsetY, g.gridW, g.gridH);
+        clearGlow();
+        pop();
+      }
+
+      // Simple black hole: dark transparent circle (no ring, no effects)
+      function drawBlackHoleShadow(x, y, radius) {
+        // Draw a soft, semi-transparent dark disk.
+        // Placed in the pipeline so it sits above the background/grid,
+        // but below stars/planets/ships.
+        push();
+        noStroke();
+        // Slightly translucent black; tweak alpha for stronger/weaker darkening
+        fill(0, 0, 0, 120);
+        circle(x, y, radius * 2);
+        pop();
+      }
+
+      function drawAsterisk(x, y, r, alpha=220) {
+        // 8-point asterisk (Asteroids-like twinkle), phosphor green
+        stroke(P.G[0], P.G[1], P.G[2], alpha);
+        strokeWeight(Math.max(1, r * 0.22) / currentStrokeScale());
+        line(x - r, y, x + r, y);                    // —
+        line(x, y - r, x, y + r);                    // |
+        line(x - r*0.7, y - r*0.7, x + r*0.7, y + r*0.7); // \
+        line(x - r*0.7, y + r*0.7, x + r*0.7, y - r*0.7); // /
+      }
+
+      function drawPlanetCircle(x, y, radius, isBase=false) {
+        // Default planet: wireframe circle
+        noFill();
+        stroke(...P.G); strokeWeight(2 / currentStrokeScale());
+        withGlow(12);
+        circle(x, y, radius * 2);
+        clearGlow();
+
+        if (isBase) {
+          // subtle outer halo
+          stroke(P.G[0], P.G[1], P.G[2], 180); strokeWeight(1 / currentStrokeScale());
+          withGlow(18);
+          circle(x, y, radius * 2 + 10);
+          clearGlow();
+        }
+      }
+
+      function drawEmpireEmblem(x, y, size, isBase=false) {
+        // Tri-bladed trefoil emblem (for Empire planets/bases)
+        noFill();
+        stroke(...P.G); strokeWeight(2.2 / currentStrokeScale());
+        withGlow(12);
+
+        // central core
+        const core = size * 0.38;
+        circle(x, y, core * 2);
+
+        // three blades at 120° intervals
+        const r1 = size * 0.6;
+        const r2 = size * 1.05;
+        for (let i = 0; i < 3; i++) {
+          const a = -Math.PI/2 + i * (2*Math.PI/3);
+          const ax = x + Math.cos(a) * r1;
+          const ay = y + Math.sin(a) * r1;
+          const bx = x + Math.cos(a + 0.2) * r2;
+          const by = y + Math.sin(a + 0.2) * r2;
+          const cx = x + Math.cos(a - 0.2) * r2;
+          const cy = y + Math.sin(a - 0.2) * r2;
+          beginShape(); vertex(ax, ay); vertex(bx, by); vertex(cx, cy); endShape(CLOSE);
+        }
+        clearGlow();
+
+        if (isBase) {
+          // halo for base
+          noFill();
+          stroke(P.G[0], P.G[1], P.G[2], 180); strokeWeight(1.6 / currentStrokeScale());
+          withGlow(18);
+          circle(x, y, size * 2.2);
+          clearGlow();
+        }
+      }
+
+      // ----- Federation Base: Fancy vector ring/arcs (previous BH effect, resized) -----
+      function drawFedBaseFancy(x, y, radius) {
+        // Core
+        noStroke(); fill(0);
+        circle(x, y, radius * 1.35); // smaller core for a "tech ring" look
+
+        // Lens-style double ring
+        noFill();
+        stroke(P.G[0], P.G[1], P.G[2], FED_BASE_RING_ALPHA);
+        strokeWeight(FED_BASE_RING_THICK / currentStrokeScale());
+        withGlow(10, FED_BASE_GLOW);
+        circle(x, y, radius * 2 + 4);
+        stroke(P.G[0], P.G[1], P.G[2], FED_BASE_RING_ALPHA - 40);
+        circle(x, y, radius * 2);
+        clearGlow();
+
+        // Rotating short arcs (tech vibe)
+        const t = millis() / 1000;
+        const R1 = radius * 1.15;
+        const arcCount = 4;
+        stroke(P.G[0], P.G[1], P.G[2], 190);
+        strokeWeight(FED_BASE_ARC_THICK / currentStrokeScale());
+        noFill();
+        withGlow(8, FED_BASE_GLOW);
+        for (let i = 0; i < arcCount; i++) {
+          const base = t * FED_BASE_ARC_SPEED + i * (TWO_PI / arcCount);
+          arc(x, y, R1 * 2, R1 * 2, base, base + 0.45);
+        }
+        clearGlow();
+
+        // Tiny orbiting specks
+        const speckR = radius * 1.35;
+        noStroke();
+        fill(P.G[0], P.G[1], P.G[2], 180);
+        for (let i = 0; i < FED_BASE_SPECKS; i++) {
+          const a = t * (FED_BASE_ARC_SPEED * 0.8) + (i * TWO_PI / FED_BASE_SPECKS);
+          const sx = x + cos(a) * speckR;
+          const sy = y + sin(a) * speckR;
+          circle(sx, sy, Math.max(2, radius * 0.1));
+        }
+      }
+
+      // ----- Black hole: VOID (no ring/emblem) with faint inward streaks -----
+      function drawBlackHoleVoid(x, y, radius) {
+        // Core: pure void
+        noStroke(); fill(0);
+        circle(x, y, radius * 2);
+        if (radius < 5) return; // skip tiny cases
+
+        const t = millis() / 1000;
+        const baseA = t * BH_V_SPIN_SPEED;
+        const outerR = radius * 1.7;   // where streaks start
+        const innerR = radius * 0.55;  // how close they get to the core
+
+        // Very faint inward streaks (no ring, no outline)
+        strokeWeight(1.2 / currentStrokeScale());
+        withGlow(5, BH_V_GLOW);
+        for (let s = 0; s < BH_V_SPOKES; s++) {
+          // slight jitter so it's not a perfect starburst
+          const jitter = (noise(s * 0.13, t * 0.6) - 0.5) * BH_V_JITTER * TWO_PI;
+          const a = baseA + (s * TWO_PI / BH_V_SPOKES) + jitter;
+          const dirx = cos(a), diry = sin(a);
+          // segmented line that fades toward the core
+          for (let j = 0; j < BH_V_SEGMENTS; j++) {
+            const u0 = j / BH_V_SEGMENTS;
+            const u1 = (j + 1) / BH_V_SEGMENTS;
+            const r0 = lerp(outerR, innerR, u0);
+            const r1 = lerp(outerR, innerR, u1);
+            const x0 = x + dirx * r0, y0 = y + diry * r0;
+            const x1 = x + dirx * r1, y1 = y + diry * r1;
+            // alpha fades inwards
+            const aSeg = lerp(BH_V_ALPHA_OUT, BH_V_ALPHA_IN, u1);
+            stroke(P.G[0], P.G[1], P.G[2], aSeg);
+            line(x0, y0, x1, y1);
+          }
+        }
+        clearGlow();
+      }
+
+      // Center letter glyph helper (used for planets and bases)
+      // scale=0.35 makes it smaller than half the previous size
+      function drawCenterGlyph(x, y, radius, letter, scale = 0.35) {
+        if (!letter) return;
+        push();
+        noStroke(); fill(...P.G);
+        textAlign(CENTER, CENTER);
+        // Previously ~radius * 0.95; now half-size by default
+        const ts = Math.max(8, radius * 0.95 * scale);
+        textSize(ts);
+        // Default optical nudge is +1 on Y; for "E" move 1px up and left
+        let ox = 0, oy = 0;
+        if (letter === "E") { ox = 0; oy = -1; }
+        // Apply: baseline nudge (+1 on Y) plus E-specific offset
+        text(letter, x + ox, y + 1 + oy);
+        pop();
+      }
+
+  // Visual size multipliers (make worlds/bases larger without affecting letter size)
+  const PLANET_SIZE_MULT = 1.25;         // non-base planets
+  const BASE_SIZE_MULT_FED = 1.30;       // Federation bases
+  const BASE_SIZE_MULT_EMP = 1.30;       // Empire/Klingon bases
+  // (letters will use the unscaled radius so they remain small)
+
+  // Planet circle with a center letter glyph (e.g., "F" or "E")
+      function drawPlanetCircleWithGlyph(x, y, radius, letter) {
+        // outer wire circle
+        noFill();
+        stroke(...P.G); strokeWeight(2 / currentStrokeScale());
+        withGlow(12);
+        circle(x, y, radius * 2);
+        clearGlow();
+
+  // center glyph (smaller)
+  drawCenterGlyph(x, y, radius, letter, 0.35);
+      }
+
+      // Variant that draws the Empire emblem at the origin (0,0) so we can rotate it
+      function drawEmpireEmblemAtOrigin(size, isBase=false) {
+        noFill();
+        stroke(...P.G); strokeWeight(2.2 / currentStrokeScale());
+        withGlow(12);
+        const core = size * 0.38;
+        circle(0, 0, core * 2);
+        const r1 = size * 0.6;
+        const r2 = size * 1.05;
+        for (let i = 0; i < 3; i++) {
+          const a = -Math.PI/2 + i * (2*Math.PI/3);
+          const ax = Math.cos(a) * r1;
+          const ay = Math.sin(a) * r1;
+          const bx = Math.cos(a + 0.2) * r2;
+          const by = Math.sin(a + 0.2) * r2;
+          const cx = Math.cos(a - 0.2) * r2;
+          const cy = Math.sin(a - 0.2) * r2;
+          beginShape(); vertex(ax, ay); vertex(bx, by); vertex(cx, cy); endShape(CLOSE);
+        }
+        clearGlow();
+
+        if (isBase) {
+          noFill();
+          stroke(P.G[0], P.G[1], P.G[2], 180); strokeWeight(1.6 / currentStrokeScale());
+          withGlow(18);
+          circle(0, 0, size * 2.2);
+          clearGlow();
+        }
+      }
+
+      function drawBlackHole(x, y, radius) {
+        noStroke(); fill(0);
+        circle(x, y, radius * 2);
+        // faint lensing ring in green
+        noFill(); stroke(P.G[0], P.G[1], P.G[2], 110); strokeWeight(1.5 / currentStrokeScale());
+        circle(x, y, radius * 2 + 6);
+      }
+
+      // ---- Ship glyphs (all phosphor green) ----
+      function drawFedShip(x, y, size, shieldsUp=false) {
+        // Starfleet delta/arrowhead
+        noFill();
+        stroke(...P.G); strokeWeight(2.2 / currentStrokeScale());
+        withGlow(10);
+        beginShape();
+          vertex(x, y - size * 0.9);
+          vertex(x - size * 0.55, y + size * 0.8);
+          vertex(x, y + size * 0.5);
+          vertex(x + size * 0.55, y + size * 0.8);
+        endShape(CLOSE);
+        // inner cut line
+        line(x, y + size * 0.5, x, y - size * 0.6);
+        clearGlow();
+
+        if (shieldsUp) drawShieldHalo(x, y, size);
+      }
+
+      function drawEmpireShipPointyFan(x, y, size, shieldsUp=false) {
+        // Pointy front (dart) + fanned rear fins
+        noFill();
+        stroke(...P.G); strokeWeight(2.2 / currentStrokeScale());
+        withGlow(10);
+
+        // main hull: sharp nose, wide stern with slight notch
+        beginShape();
+          vertex(x, y - size * 1.05);            // sharp nose
+          vertex(x - size * 0.55, y + size * 0.45);
+          vertex(x - size * 0.20, y + size * 0.75); // left stern
+          vertex(x,               y + size * 0.62); // center notch
+          vertex(x + size * 0.20, y + size * 0.75); // right stern
+          vertex(x + size * 0.55, y + size * 0.45);
+        endShape(CLOSE);
+
+        // fan fins at the back (three small flares)
+        const yBase = y + size * 0.62;
+        line(x, yBase, x, y + size * 0.95); // center fin
+        line(x, yBase, x - size * 0.35, y + size * 0.9); // left fin
+        line(x, yBase, x + size * 0.35, y + size * 0.9); // right fin
+
+        clearGlow();
+
+        if (shieldsUp) drawShieldHalo(x, y, size);
+      }
+
+      function drawRomulanShip(x, y, size, shieldsUp=false) {
+        // Swept-wing bird-of-prey: wide V with winglets
+        noFill();
+        stroke(...P.G); strokeWeight(2.2 / currentStrokeScale());
+        withGlow(10);
+
+        const w = size * 1.3;
+        const h = size * 0.9;
+
+        // main chevron
+        beginShape();
+          vertex(x, y - h * 0.25);            // slight forward beak
+          vertex(x - w * 0.9, y + h * 0.4);   // left wing tip
+          vertex(x - w * 0.35, y + h * 0.15); // inner left
+          vertex(x, y + h * 0.55);            // tail root
+          vertex(x + w * 0.35, y + h * 0.15); // inner right
+          vertex(x + w * 0.9, y + h * 0.4);   // right wing tip
+        endShape(CLOSE);
+
+        // winglet notches
+        line(x - w * 0.62, y + h * 0.28, x - w * 0.35, y + h * 0.15);
+        line(x + w * 0.62, y + h * 0.28, x + w * 0.35, y + h * 0.15);
+
+        clearGlow();
+
+        if (shieldsUp) drawShieldHalo(x, y, size);
+      }
+
+      function drawShieldHalo(x, y, size) {
+        noFill();
+        stroke(P.G[0], P.G[1], P.G[2], 180); strokeWeight(2 / currentStrokeScale());
+        withGlow(16, 'rgba(0,170,0,0.65)');
+        circle(x, y, size * 2.2);
+        clearGlow();
+      }
+
+      // -------- drawing --------
+      function drawGrid(g) {
+        // Only the outer border (no interior gridlines)
+        noFill();
+        stroke(P.G[0], P.G[1], P.G[2], 180);
+        strokeWeight(2 / currentStrokeScale());
+        withGlow(8, 'rgba(0,170,0,0.7)');
+        rect(g.offsetX, g.offsetY, g.gridW, g.gridH);
+        clearGlow();
+      }
+
+      function drawScanlines() {
+        // Dark transparent scanlines overlay (no geometry movement)
+        // Uses MULTIPLY so stripes darken underlying pixels for a classy CRT feel
+        push();
+        blendMode(MULTIPLY);
+        noStroke();
+        const step = 3;      // distance between stripes (px)
+        const stripeH = 2;   // stripe thickness (px)
+        const alpha = 90;    // opacity of the dark band (0-255)
+        fill(0, 0, 0, alpha);
+        for (let y = 0; y < height; y += step) {
+          rect(0, y, width, stripeH);
+        }
+        pop();
+      }
+
+      // Subtle CRT-style raster overlay (darkens scene slightly).
+      // Draw LAST. Uses MULTIPLY so it never floods the color.
+      function drawSubtleRasterOverlayClipped(g) {
+        // Clip to grid so raster doesn't cover the HUD margins
+        const ctx = drawingContext;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(g.offsetX, g.offsetY, g.gridW, g.gridH);
+        ctx.clip();
+
+        push();
+        blendMode(MULTIPLY);
+        noStroke();
+        const step = 4;          // spacing between stripes (px)  ← was 3
+        const stripeH = 1;       // thin stripe thickness (px)
+        const alpha = 44;        // slightly stronger than before  ← was 34
+        fill(0, 0, 0, alpha);
+        for (let y = 0; y < height; y += step) {
+          rect(0, y, width, stripeH);
+        }
+        pop(); // restore BLEND
+        ctx.restore();
+      }
+
+  // ====== ZOOM SYSTEM (Ken Burns, fills entire canvas) ======
+  // Zoom to ~50 columns (≈1.5x), then pan across grid in a serpentine path.
+  const ZOOM_TARGET_COLS = 50;
+  // During zoom we fill the whole canvas, so vertical viewport (in rows)
+  // is derived from canvas aspect: rows ~= cols * (canvasH / canvasW).
+  function targetRowsForCanvas(){ return ZOOM_TARGET_COLS * (height / width); }
+  const ZOOM_IN_MS   = 1800;
+  const PAN_MS       = 4500;    // time to move to next waypoint
+  const HOLD_MS      = 800;     // slight dwell at each waypoint
+  const ZOOM_OUT_MS  = 1800;
+
+      let zoomEnabled = false;
+  let zoomPhase = "idle"; // "idle" | "in" | "tourMove" | "tourHold" | "out"
+  let zoomScaleX = 1, zoomScaleY = 1;
+      // current center (in grid cell coordinates, 1-based like other helpers)
+      let zoomCenter = { v: Math.floor(ROWS/2), h: Math.floor(COLS/2) };
+      let zoomFromCenter = { v: zoomCenter.v, h: zoomCenter.h };
+      let zoomToCenter   = { v: zoomCenter.v, h: zoomCenter.h };
+      let zoomPhaseStart = 0;
+      let waypoints = [];
+      let waypointIndex = 0;
+
+      function clampToGridCell(h, v, marginH, marginV) {
+        return {
+          h: Math.max(1+marginH, Math.min(COLS-marginH, h)),
+          v: Math.max(1+marginV, Math.min(ROWS-marginV, v)),
+        };
+      }
+
+      function buildKenBurnsPath() {
+        // serpentine centers spaced by the zoom window width/height
+        const tRows = targetRowsForCanvas();
+        const marginH = Math.ceil(ZOOM_TARGET_COLS/2) + 1; // keep viewport inside borders
+        const marginV = Math.ceil(tRows/2) + 1;
+        const stepH = Math.max(8, Math.floor(ZOOM_TARGET_COLS * 0.9)); // ~window stride
+        const stepV = Math.max(8, Math.floor(tRows * 0.9));
+        const rows = [];
+        for (let v = marginV; v <= ROWS - marginV; v += stepV) rows.push(v);
+        const cols = [];
+        for (let h = marginH; h <= COLS - marginH; h += stepH) cols.push(h);
+
+        const pts = [];
+        for (let ri = 0; ri < rows.length; ri++) {
+          const v = rows[ri];
+          if (ri % 2 === 0) {
+            for (let ci = 0; ci < cols.length; ci++) pts.push({h: cols[ci], v});
+          } else {
+            for (let ci = cols.length-1; ci >= 0; ci--) pts.push({h: cols[ci], v});
+          }
+        }
+        // start from center, then path
+        const center = { h: Math.floor(COLS/2), v: Math.floor(ROWS/2) };
+        return [center, ...pts];
+      }
+
+      function easingCubic(t) { return t < 0 ? 0 : t > 1 ? 1 : (t<0.5?4*t*t*t:1 - Math.pow(-2*t+2,3)/2); }
+
+      function startZoomFromFull(now) {
+        // Always begin from full grid to grid-center
+        zoomScaleX = 1; zoomScaleY = 1;
+        zoomCenter = { v: Math.floor(ROWS/2), h: Math.floor(COLS/2) };
+        zoomFromCenter = {...zoomCenter};
+        zoomToCenter   = {...zoomCenter};
+        waypoints = buildKenBurnsPath();
+        waypointIndex = 0;
+        zoomPhase = "in";
+        zoomPhaseStart = now;
+      }
+
+      function computeTargetScales() {
+        // Find scales so that a viewport of (ZOOM_TARGET_COLS x targetRows) cells fills the canvas.
+        const g = gridGeom();
+        const tRows = targetRowsForCanvas();
+        const worldW = ZOOM_TARGET_COLS * g.cell;
+        const worldH = tRows * g.cell;
+        return { sx: width / worldW, sy: height / worldH };
+      }
+
+      function updateZoom(now) {
+        if (!zoomEnabled) {
+          zoomPhase = "idle";
+          zoomScaleX = 1; zoomScaleY = 1;
+          return;
+        }
+
+        if (zoomPhase === "idle") {
+          startZoomFromFull(now);
+          return;
+        }
+
+        if (zoomPhase === "in") {
+          const t = (now - zoomPhaseStart) / ZOOM_IN_MS;
+          const p = easingCubic(constrain(t, 0, 1));
+          const { sx, sy } = computeTargetScales();
+          zoomScaleX = lerp(1, sx, p);
+          zoomScaleY = lerp(1, sy, p);
+          // keep center fixed at grid center while zooming in
+          zoomCenter = { v: Math.floor(ROWS/2), h: Math.floor(COLS/2) };
+          if (t >= 1) {
+            zoomScaleX = sx; zoomScaleY = sy;
+            // set up first tour move towards first waypoint (which is center; skip)
+            waypointIndex = 1; // after center
+            zoomFromCenter = {...zoomCenter};
+            const tRows = targetRowsForCanvas();
+            zoomToCenter = clampToGridCell(
+              waypoints[waypointIndex].h,
+              waypoints[waypointIndex].v,
+              Math.ceil(ZOOM_TARGET_COLS/2),
+              Math.ceil(tRows/2)
+            );
+            zoomPhase = "tourMove";
+            zoomPhaseStart = now;
+          }
+          return;
+        }
+
+        if (zoomPhase === "tourMove") {
+          const { sx, sy } = computeTargetScales();
+          zoomScaleX = sx; zoomScaleY = sy;
+          const t = (now - zoomPhaseStart) / PAN_MS;
+          const p = easingCubic(constrain(t, 0, 1));
+          // interpolate center
+          zoomCenter = {
+            h: lerp(zoomFromCenter.h, zoomToCenter.h, p),
+            v: lerp(zoomFromCenter.v, zoomToCenter.v, p),
+          };
+          if (t >= 1) {
+            zoomCenter = {...zoomToCenter};
+            zoomPhase = "tourHold";
+            zoomPhaseStart = now;
+          }
+          return;
+        }
+
+        if (zoomPhase === "tourHold") {
+          const { sx, sy } = computeTargetScales();
+          zoomScaleX = sx; zoomScaleY = sy;
+          if (now - zoomPhaseStart >= HOLD_MS) {
+            waypointIndex = (waypointIndex + 1) % waypoints.length;
+            zoomFromCenter = {...zoomCenter};
+            const tRows = targetRowsForCanvas();
+            zoomToCenter = clampToGridCell(
+              waypoints[waypointIndex].h,
+              waypoints[waypointIndex].v,
+              Math.ceil(ZOOM_TARGET_COLS/2),
+              Math.ceil(tRows/2)
+            );
+            zoomPhase = "tourMove";
+            zoomPhaseStart = now;
+          }
+          return;
+        }
+
+        if (zoomPhase === "out") {
+          const t = (now - zoomPhaseStart) / ZOOM_OUT_MS;
+          const p = easingCubic(constrain(t, 0, 1));
+          // ease both axes back to 1
+          const { sx, sy } = computeTargetScales();
+          zoomScaleX = lerp(sx, 1, p);
+          zoomScaleY = lerp(sy, 1, p);
+          // center back toward full-grid center as we zoom out
+          const center = { v: Math.floor(ROWS/2), h: Math.floor(COLS/2) };
+          zoomCenter = {
+            h: lerp(zoomCenter.h, center.h, p),
+            v: lerp(zoomCenter.v, center.v, p),
+          };
+          if (t >= 1) {
+            zoomScaleX = 1; zoomScaleY = 1;
+            zoomCenter = center;
+            zoomPhase = "idle";
+          }
+          return;
+        }
+      }
+
+      function isZoomActive() {
+        return zoomEnabled && (zoomPhase !== "idle" || Math.abs(zoomScaleX - 1) > 0.001 || Math.abs(zoomScaleY - 1) > 0.001);
+      }
+
+      function currentStrokeScale() {
+        // Keep lines consistent thickness while zoomed (use average of axes)
+        return isZoomActive() ? (zoomScaleX + zoomScaleY) * 0.5 : 1;
+      }
+
+      function pushZoomTransform(g) {
+        if (!isZoomActive()) return false;
+
+        const center = gridToPx1(zoomCenter.v, zoomCenter.h, g);
+        push();
+        // Center on the grid rect center, then scale around target
+        translate(g.offsetX + g.gridW/2, g.offsetY + g.gridH/2);
+        scale(zoomScaleX, zoomScaleY);
+        translate(-center.x, -center.y);
+        return true;
+      }
+      function popZoomTransform(applied) {
+        if (applied) pop();
+      }
+
+      function keyPressed() {
+        if (key === 'z' || key === 'Z') {
+          // Toggle behavior:
+          // - If turning ON: start from full grid and zoom into center
+          // - If turning OFF: gracefully zoom back out to full grid
+          if (!zoomEnabled) {
+            zoomEnabled = true;
+            zoomPhase = "idle";   // next updateZoom() will call startZoomFromFull()
+            zoomScaleX = 1; zoomScaleY = 1;
+            const center = { v: Math.floor(ROWS/2), h: Math.floor(COLS/2) };
+            zoomCenter = center;
+          } else {
+            // from any state, go to "out" and then idle
+            zoomPhase = "out";
+            zoomPhaseStart = millis();
+          }
+        }
+      }
+
+      let font;
+      // ====== p5 lifecycle ======
+      function preload() {
+        font = loadFont("assets/battle.ttf");
+      }
+      function setup() {
+        createCanvas(windowWidth, windowHeight);
+        if (font) {
+          textFont(font);
+        } else {
+          textFont('ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace');
+        }
+        textSize(12);
+        // keep REST polling and start live events (fresh only)
+        refresh().finally(schedule);
+        connectEventsStream();
+      }
+
+      function windowResized() {
+        resizeCanvas(windowWidth, windowHeight);
+      }
+
+      // Clean up EventSource on page unload
+      window.addEventListener('beforeunload', () => { try { eventSource?.close(); } catch(_){} });
+
+      function draw() {
+        background(5, 6, 8);
+
+        const g = gridGeom();
+
+        // Update zoom state
+        updateZoom(millis());
+
+        // ---- Draw grid & world ----
+        // When zooming to fill the canvas, skip clipping (we clamp centers instead).
+        let didClip = false;
+        if (!isZoomActive()) {
+          beginGridClip(g);
+          didClip = true;
+        }
+        const applied = pushZoomTransform(g);
+
+  // subtle background glow behind everything in the grid
+  drawGridBackgroundGlow(g);
+        // Grid first (so world sits above the lines)
+        drawGrid(g);
+
+          // Update motion headings BEFORE rendering ships so we have fresh angles
+          for (let i = 0; i < ships.length; i++) {
+            updateShipMotionRecord(ships[i], g);
+          }
+
+        if (!timestamp) {
+          if (applied) popZoomTransform(applied);
+          if (didClip) endGridClip();
+          noStroke(); fill(...HUD_TEXT);
+          text("connecting...", g.offsetX + 8, g.offsetY + 16);
+          drawScanlines();
+          return;
+        }
+
+        // ----- blackholes (simple dark transparent circles) -----
+        // Draw after grid background/glow and grid lines, but before stars/planets/ships.
+        for (let i = 0; i < blackholes.length; i++) {
+          const b = blackholes[i];
+          if (!b?.position) continue;
+          const p = gridToPx1(b.position.v, b.position.h, g);
+          const r = Math.max(8, g.cell * 0.32); // modest size; adjust if needed
+          drawBlackHoleShadow(p.x, p.y, r);
+        }
+
+        // ----- stars (asterisks with twinkle) -----
+        for (let i = 0; i < stars.length; i++) {
+          const s = stars[i];
+          if (!s?.position) continue;
+          const p = gridToPx1(s.position.v, s.position.h, g);
+          const r = Math.max(2, g.cell * 0.22);
+          const t = millis();
+          const phase = getStarPhase(i);
+          const tw = 1.0 + STAR_TWINKLE_AMPL * Math.sin(t * STAR_TWINKLE_SPEED * 1000 + phase);
+          const alpha = 180 + 40 * tw;  // 180–220
+          drawAsterisk(p.x, p.y, r * tw, alpha);
+        }
+
+
+        // ----- planets (with base animations) -----
+        for (let i = 0; i < planets.length; i++) {
+          const pl = planets[i];
+          if (!pl?.position) continue;
+          const p = gridToPx1(pl.position.v, pl.position.h, g);
+          const side = (pl.side || '').toUpperCase();
+          const r = Math.max(6, g.cell * 0.36);
+          // Choose a larger visual radius for the world/base itself
+          const rVisual =
+            (side.includes('EMPIRE') || side.includes('KLINGON'))
+              ? (pl.isBase ? r * BASE_SIZE_MULT_EMP : r * PLANET_SIZE_MULT)
+              : (side.includes('FED')
+                   ? (pl.isBase ? r * BASE_SIZE_MULT_FED : r * PLANET_SIZE_MULT)
+                   : r * PLANET_SIZE_MULT);
+
+          if (side.includes('EMPIRE') || side.includes('KLINGON')) {
+            if (pl.isBase) {
+              // Empire base: bigger spinning emblem
+              push();
+              translate(p.x, p.y);
+              const spin = (millis() / 1000) * EMPIRE_BASE_SPIN_SPEED;
+              rotate(spin);
+              drawEmpireEmblemAtOrigin(rVisual, true);
+              pop();
+              // Keep letter small (use original r)
+              drawCenterGlyph(p.x, p.y, r, "E", 0.35);
+            } else {
+              // Empire non-base: larger circle, small "E"
+              drawPlanetCircle(p.x, p.y, rVisual, false);
+              drawCenterGlyph(p.x, p.y, r, "E", 0.35);
+            }
+          } else if (side.includes('FED')) {
+            if (pl.isBase) {
+              // Federation base: larger fancy tech base
+              drawFedBaseFancy(p.x, p.y, rVisual);
+              // Keep letter small
+              drawCenterGlyph(p.x, p.y, r, "F", 0.35);
+            } else {
+              // Federation non-base: larger circle, small "F"
+              drawPlanetCircle(p.x, p.y, rVisual, false);
+              drawCenterGlyph(p.x, p.y, r, "F", 0.35);
+            }
+          } else {
+            // Others (e.g., Romulan/Neutral): just make the planet a bit larger
+            drawPlanetCircle(p.x, p.y, rVisual, !!pl.isBase);
+          }
+
+          // Labeling removed per request:
+          //  - Commented out PLANET/BASE text rendering
+          /*
+          {
+            const isBase = !!pl.isBase;
+            // Positions are 1-based in our world model; display as (h,v)
+            const h = pl?.position?.h, v = pl?.position?.v;
+            const coordStr = (h && v) ? ` (${h},${v})` : "";
+            const planetLabel = isBase ? `BASE${coordStr}` : `PLANET${coordStr}`;
+            noStroke(); fill(...HUD_TEXT);
+            if (isZoomActive()) labelNoClamp(planetLabel, p.x + 8, p.y - 8);
+            else                labelInside(planetLabel, p.x + 8, p.y - 8, g);
+          }
+          */
+        }
+
+        // ----- ships (glyph by side) -----
+        for (let i = 0; i < ships.length; i++) {
+          const sh = ships[i];
+          if (!sh?.position) continue;
+          const p = gridToPx1(sh.position.v, sh.position.h, g);
+          const sz = Math.max(7, g.cell * 0.42);
+          const side = (sh.side || '').toUpperCase();
+
+            const k = shipKey(sh);
+            const now = millis();
+            const aimInfo = shipAim.get(k);
+            const hasAim = aimInfo && now < aimInfo.until;
+            // Prefer shooting aim; otherwise use motion heading (recent if moved in last MOTION_HOLD_MS)
+            const motion = shipMotion.get(k);
+            const motionRecent = motion && (now - (motion.lastMoveAt||0) <= MOTION_HOLD_MS);
+            // Choose render angle:
+            //  - aim angle when firing,
+            //  - else most recent motion angle (recent if available; if not, keep last stored),
+            //  - else default upright after +HALF_PI (baseAngle 0)
+            let baseAngle = 0;
+            if (hasAim) {
+              baseAngle = aimInfo.angle;
+            } else if (motion && motion.angle != null) {
+              baseAngle = motion.angle; // use last known motion angle
+            }
+
+            // Idle scanning: gentle Perlin noise sway when not aiming and not moving recently
+            let finalAngle = baseAngle;
+            if (!hasAim && !motionRecent) {
+              const seed = getIdleSeed(k);
+              const tSec = now * 0.001;
+              const n = noise(seed + tSec * IDLE_NOISE_RATE); // 0..1
+              const sway = (n - 0.5) * 2 * IDLE_NOISE_AMP;     // -AMP..+AMP radians
+              finalAngle = baseAngle + sway;
+            }
+            const renderAngle = finalAngle + HALF_PI;
+
+            push();
+            translate(p.x, p.y);
+            rotate(renderAngle);
+            // Draw ship at origin (0,0) now that we've rotated
+            if (side.includes('FED')) {
+              drawFedShip(0, 0, sz, !!sh.shieldsUp);
+            } else if (side.includes('EMPIRE') || side.includes('KLINGON')) {
+              drawEmpireShipPointyFan(0, 0, sz, !!sh.shieldsUp);
+            } else if (side.includes('ROMULAN')) {
+              drawRomulanShip(0, 0, sz, !!sh.shieldsUp);
+            } else {
+              // default to Federation glyph if unknown
+              drawFedShip(0, 0, sz, !!sh.shieldsUp);
+            }
+            pop();
+
+          if (sh.name) {
+            noStroke(); fill(...HUD_TEXT);
+            if (isZoomActive()) labelNoClamp(sh.name, p.x + 8, p.y + 12);
+            else                labelInside(sh.name, p.x + 8, p.y + 12, g);
+          }
+        }
+
+        // Torpedoes & Phasers should scale/translate with the world,
+        // so update/draw them BEFORE we pop the zoom transform.
+        // Test spawners (disabled when ENABLE_TEST_EVENTS=false)
+        if (ENABLE_TEST_EVENTS) {
+          torpedoTestTicker();
+          phaserTestTicker();
+          supernovaTestTicker();
+          smallExplosionTestTicker();
+          commTestTicker();
+          dockTestTicker();
+        }
+
+        // Always draw active effects (SSE/live events also add to these)
+        updateAndDrawTorpedoes();
+        updateAndDrawPhasers();
+        updateAndDrawSupernovas();
+        updateAndDrawSmallExplosions();
+        // NEW: live-driven FX (world space)
+        updateAndDrawShieldRipples();   // shields
+        updateAndDrawCaptures();        // planet captured
+        updateAndDrawBuilds();          // base created
+        updateAndDrawRemovals();        // base removed
+        // Comms & Dock
+        updateAndDrawComms();
+        updateAndDrawDocks();
+
+  popZoomTransform(applied);
+  if (didClip) endGridClip();
+
+        // Subtle raster over the GRID only (dark, barely-there) — draw before HUD so HUD stays crisp
+        drawSubtleRasterOverlayClipped(g);
+
+        // HUD (screen space)
+        if (HUD_MODE === "battlezone") {
+          drawHUDStatsBattlezone(g);
+        } else {
+          drawHUDStatsPanel(g);
+        }
+
+        // HUD (footer)
+        noStroke(); fill(146, 154, 168);
+        text("last update: " + new Date(timestamp).toLocaleTimeString(), 12, height - 12);
+      }
+    </script>
+  </body>
+</html>
