@@ -26,189 +26,39 @@
   const ROWS = 75, COLS = 75;
   const GRID_PAD = 20;
   const POLL_MS = 5200;
-  // ---- testing toggles ----
-  const ENABLE_TEST_EVENTS = false;  // turn random demo spawners ON/OFF
 
-      // ====== LIVE EVENT CONFIG (SSE) ======
-      const EVENTS_API_BASE = "https://decwarjs.com/api"; // events live here
+      // Phosphor vector palette (single color)
+      const P = { G: [0, 170, 0] };         // #0a0
+      const HUD_TEXT = [0, 170, 0];
 
-      // Only listen to what we care about (server may pre-filter)
-      const EVENT_TYPES = [
-        "ship_destroyed","ship_moved",
-        "phaser","torpedo","ship_hit","ship_hull_changed",
-        "shields_toggled","shields_changed",
-        "planet_captured","planet_base_created","planet_base_removed","planet_hit",
-        "comms","nova_triggered"
-      ];
+      // ===== Testing / Events toggles =====
+      // Disable all timed random test spawners (phaser/torp/comms/supernova/etc.)
+      const ENABLE_TEST_EVENTS = false;
 
-      // Live events state
-  let eventSource = null;
-  let eventRetry = 0;
-  let eventStartAt = 0; // for client-side "fresh only" filtering if payloads include timestamps
-      const MAX_EVENT_RETRY_MS = 15000;
+      // ===== Event coordinate assumptions & debug =====
+      // FORCE: events use bottom-left origin (v increases upward), to match grid.
+      // (You can still press "K" to toggle if needed.)
+      let EVENTS_V_IS_TOP_LEFT = false;  // ← was true
+      let EVENTS_V_CALIBRATED = true;    // ← lock it so auto-calibration won't flip it
 
-      // Utility: find by id with flexible keying
-      function findById(arr, id) {
-        if (!Array.isArray(arr) || id == null) return null;
-        return arr.find(x => x?.id === id || x?.name === id);
-      }
+      // Show a tiny dot where each accepted event lands (helps verify coords)
+      const SHOW_EVENT_MARKERS = true;
 
-      function clampRetry(ms){ return Math.min(ms, MAX_EVENT_RETRY_MS); }
+        // ===== LIVE EVENT CONFIG (SSE) =====
+        // Derive events base from your API_BASE to avoid mismatches.
+        // If API_BASE already ends with /api, use it as-is; otherwise append /api.
+        const API_ROOT_FOR_EVENTS = (typeof API_BASE === "string" && API_BASE)
+          ? API_BASE
+          : "https://decwarjs.com";
+        const EVENTS_API_BASE = API_ROOT_FOR_EVENTS.endsWith("/api")
+          ? API_ROOT_FOR_EVENTS
+          : (API_ROOT_FOR_EVENTS.replace(/\/+$/,"") + "/api");
 
-      function startEventStream() {
-        try {
-          if (eventSource) { try { eventSource.close(); } catch(_){} }
-          const params = new URLSearchParams();
-          if (Array.isArray(EVENT_TYPES) && EVENT_TYPES.length) {
-            params.set("types", EVENT_TYPES.join(","));
-          }
-          const url = `${EVENTS_API_BASE}/events${params.toString()?`?${params.toString()}`:""}`;
-          const es = new EventSource(url, { withCredentials: false });
-          eventSource = es;
+      const EVENT_TYPES = ["ship_destroyed","ship_moved","phaser","torpedo","ship_hit","ship_hull_changed","shields_toggled","shields_changed","planet_captured","planet_base_created","planet_base_removed","planet_hit","comms","romulan_comms","nova_triggered"];
 
-          es.onopen = () => {
-            eventRetry = 0;
-            // mark as connected so HUD stops showing "connecting..." if we haven't polled yet
-            timestamp = timestamp || Date.now();
-            // console.debug("SSE connected", url);
-          };
-
-          es.onerror = () => {
-            // console.warn("SSE error; will retry");
-            try { es.close(); } catch(_){ }
-            scheduleEventReconnect();
-          };
-
-          // Some servers send specific event types ("event:")
-          for (const t of EVENT_TYPES) {
-            es.addEventListener(t, ev => handleEvent(t, ev));
-          }
-          // Fallback: generic message handler with { type, payload }
-          es.onmessage = (ev) => handleEvent(null, ev);
-        } catch (e) {
-          // console.error("SSE init failed", e);
-          scheduleEventReconnect();
-        }
-      }
-
-      function scheduleEventReconnect(){
-        const backoff = clampRetry(1000 * Math.pow(2, Math.min(5, eventRetry++)) + Math.random()*500);
-        setTimeout(startEventStream, backoff);
-      }
-
-      function parseEventData(ev){
-        try { return JSON.parse(ev.data); } catch(_) { return null; }
-      }
-
-      function handleEvent(explicitType, ev) {
-        const data = parseEventData(ev);
-        if (!data) return;
-        const type = explicitType || data.type || data.event;
-        const payload = data.payload ?? data;
-        if (!type) return;
-        // Optional client-side fresh-only filter if payloads include a time field
-        if (eventStartAt) {
-          const pt = payload?.ts ?? payload?.timestamp ?? payload?.time ?? payload?.t;
-          if (pt != null) {
-            let tm = null;
-            if (typeof pt === 'number') tm = pt;
-            else if (typeof pt === 'string') {
-              const parsed = Date.parse(pt);
-              if (!Number.isNaN(parsed)) tm = parsed;
-            }
-            if (tm && tm < eventStartAt) return; // ignore backlog
-          }
-        }
-        (eventHandlers[type] || eventHandlers.__default)(payload, type);
-        // Note activity
-        timestamp = Date.now();
-      }
-
-      // Public entry: start stream and mark fresh-only threshold
-      function connectEventsStream() {
-        eventStartAt = Date.now();
-        startEventStream();
-      }
-
-      // ====== EVENT → WORLD RESOLVERS ======
-      function findShipByName(name) {
-        const n = String(name||"").toLowerCase();
-        return ships.find(s => String(s.shipName||s.name||"").toLowerCase() === n);
-      }
-      function findPlanetByName(name) {
-        const n = String(name||"").toLowerCase();
-        return planets.find(p => String(p.name||"").toLowerCase() === n);
-      }
-      function findEntityAtCell(kind, v, h) {
-        const arr = (kind === "ship") ? ships
-                 : (kind === "planet" || kind === "base") ? planets
-                 : (kind === "star") ? stars
-                 : (kind === "blackhole") ? blackholes
-                 : [];
-        return arr.find(e => e?.position?.v === v && e?.position?.h === h);
-      }
-
-      // ====== POSITIONED STARTERS (cells → pixels) ======
-      function startSmallExplosionAtCell(v, h) {
-        const g = gridGeom(); const p = gridToPx1(v, h, g);
-        const baseR = Math.max(6, g.cell * 0.28);
-        const parts = [];
-        for (let i=0;i<SX_PARTS;i++) parts.push({ ang: random(TWO_PI), spd: (0.9+random()*0.8)*g.cell });
-        smallExplosions.push({ x:p.x, y:p.y, t0: millis(), baseR, parts });
-      }
-
-      function startCommAtCell(v, h) {
-        const g = gridGeom(); const p = gridToPx1(v, h, g);
-        const maxR = Math.max(g.cell * COMM_MAX_RADIUS_CELLS, 24);
-        comms.push({ x: p.x, y: p.y, t0: millis(), maxR });
-      }
-
-      function startSupernovaAtCell(v, h) {
-        const g = gridGeom(); const p = gridToPx1(v, h, g);
-        const baseR = Math.max(6, g.cell * 0.35);
-        const parts = [];
-        for (let i=0;i<SN_PARTICLES;i++) {
-          const ang = random(TWO_PI);
-          const speed = (0.9 + random() * 1.6) * g.cell;
-          const life = 0.7 + random() * 0.6;
-          parts.push({ ang, speed, life });
-        }
-        supernovas.push({ x: p.x, y: p.y, t0: millis(), baseR, parts });
-      }
-
-      // Generic phaser/torp from/to cells (works for ship→anything)
-      function firePhaserFromToCells(vFrom, hFrom, vTo, hTo) {
-        const g = gridGeom();
-        const start = gridToPx1(vFrom, hFrom, g);
-        const end   = gridToPx1(vTo,   hTo,   g);
-        const now = millis();
-        // draw phase + hold are already respected by updateAndDrawPhasers()
-        phasers.push({ start, end, t0: now });
-      }
-
-      function fireTorpedoFromToCells(vFrom, hFrom, vTo, hTo) {
-        const g = gridGeom();
-        const start = gridToPx1(vFrom, hFrom, g);
-        const end   = gridToPx1(vTo,   hTo,   g);
-        const now = millis();
-        // give the firing ship a temporary aim if we can identify it
-        // (optional: derive angle for nicer heading cue)
-        const dx = end.x - start.x, dy = end.y - start.y;
-        const aim = Math.atan2(dy, dx);
-        // we try to find a ship at from-cell to store aim under a synthetic key
-        const sh = findEntityAtCell("ship", vFrom, hFrom);
-        const key = sh ? shipKey(sh) : `cell:${vFrom},${hFrom}`;
-        shipAim.set(key, { angle: aim, until: now + TORPEDO_TRAVEL_MS + 400 });
-
-        torpedoes.push({
-          start, end,
-          t0: now,
-          duration: TORPEDO_TRAVEL_MS,
-          trail: [],
-          exploded: false,
-          explosionT: 0,
-        });
-      }
+      // -------- state --------
+      let ships = [], planets = [], stars = [], blackholes = [];
+      let timestamp;
 
       // ====== SHIELD RIPPLE FX ======
       const SHIELD_MS = 1200;               // total duration
@@ -524,14 +374,6 @@
 
         __default(_payload, _type){ /* ignore unknown types */ },
       };
-
-      // Phosphor vector palette (single color)
-  const P = { G: [0, 170, 0] };         // #0a0
-  const HUD_TEXT = [0, 170, 0];
-
-      // -------- state --------
-      let ships = [], planets = [], stars = [], blackholes = [];
-      let timestamp;
 
         // --- Ship heading state: aim & motion ---
         // Existing aim store (when shooting)
@@ -1119,6 +961,159 @@
         }
       }
 
+      // ====== EVENT DISPATCH → FX ======
+      function handleLiveEvent(e) {
+        const p = e?.payload || {};
+        const at   = normMaybe(p.at);
+        const from = normMaybe(p.from);
+        const to   = normMaybe(p.to);
+        // Auto-calibration disabled (forced bottom-left); press "K" to toggle manually if needed.
+
+        switch (e.type) {
+          // ---- WEAPONS ----
+          case "phaser": {
+            let f = normMaybe(p.by?.ship?.position) || from || normMaybe(p.by?.position);
+            let t = normMaybe(p.target?.position) || to || normMaybe(p.collision?.position) || normMaybe(p.target?.at) || at;
+            // Calibration disabled (forced bottom-left)
+            if (!f || !t) {
+              const shooter = findShipByName(p.by?.shipName || p.by?.name);
+              const tgtPlanet = findPlanetByName(p.target?.name);
+              if (shooter?.position) f = f || normMaybe(shooter.position);
+              if (tgtPlanet?.position) t = t || normMaybe(tgtPlanet.position);
+            }
+            if (f && t) {
+              console.log("[FX] phaser", f, "→", t);
+              firePhaserFromToCells(f.v, f.h, t.v, t.h);
+              addEventMarkerCell(t.v, t.h);
+            } else {
+              console.log("[FX] phaser (no positions)", e);
+            }
+            break;
+          }
+          case "torpedo": {
+            let f = normMaybe(p.by?.ship?.position) || from || normMaybe(p.by?.position);
+            let t = normMaybe(p.collision?.position) || normMaybe(p.target?.position) || to || at;
+            // Calibration disabled (forced bottom-left)
+
+            if (!f) {
+              const shooter = findShipByName(p.by?.shipName || p.by?.name);
+              if (shooter?.position) f = normMaybe(shooter.position);
+            }
+            if (!t) {
+              const tgtPlanet = findPlanetByName(p.target?.name);
+              if (tgtPlanet?.position) t = normMaybe(tgtPlanet.position);
+            }
+            if (f && t) {
+              console.log("[FX] torpedo", f, "→", t);
+              fireTorpedoFromToCells(f.v, f.h, t.v, t.h);
+              addEventMarkerCell(t.v, t.h);
+            } else {
+              console.log("[FX] torpedo (no positions)", e);
+            }
+            break;
+          }
+
+          // ---- DAMAGE / BOOMS (small explosions) ----
+          case "ship_hit":
+          case "ship_hull_changed":
+          case "ship_destroyed": {
+            const sp = at || normMaybe(p.ship?.position) || normMaybe(findShipByName(p.shipName)?.position);
+            if (sp) {
+              console.log("[FX] small explosion @", sp);
+              startSmallExplosionAtCell(sp.v, sp.h);
+              addEventMarkerCell(sp.v, sp.h);
+            } else {
+              console.log("[FX] explosion (no ship pos)", e);
+            }
+            break;
+          }
+          case "planet_hit": {
+            const pp = normMaybe(p.planet?.position) || at || to;
+            if (pp) {
+              console.log("[FX] planet hit @", pp);
+              startSmallExplosionAtCell(pp.v, pp.h);
+              addEventMarkerCell(pp.v, pp.h);
+            }
+            break;
+          }
+
+          // ---- COMMS PULSE ----
+          case "comms":
+          case "romulan_comms": {
+            // Try several plausible locations for the emitter:
+            // - from.ship.position / from.position
+            // - by.ship.position / ship.position
+            // - explicit 'at' from the event (already normalized earlier)
+            let sp =
+              normMaybe(p.from?.ship?.position) ||
+              normMaybe(p.from?.position)       ||
+              normMaybe(p.by?.ship?.position)   ||
+              normMaybe(p.ship?.position)       ||
+              at;
+
+            // Last resort: resolve by name from live ship list.
+            if (!sp) {
+              const nm = p.from?.shipName || p.from?.name || p.by?.shipName || p.shipName;
+              const sh = nm ? findShipByName(nm) : null;
+              if (sh?.position) sp = normMaybe(sh.position);
+            }
+
+            if (sp) {
+              console.log("[FX] comm pulse @", sp, "(type:", e.type, ")");
+              startCommAtCell(sp.v, sp.h);
+              addEventMarkerCell(sp.v, sp.h);
+            } else {
+              console.log("[FX] comm pulse — no source position found", e);
+            }
+            break;
+          }
+
+          // ---- NOVA / SUPERNOVA ----
+          case "nova_triggered": {
+            const np = at || normMaybe(p.star?.position) || normMaybe(p.position);
+            if (np) {
+              console.log("[FX] nova scheduled +3000ms @", np);
+              setTimeout(() => {
+                // Re-check star entity in case star data updated via polling
+                const starEnt = findEntityAtCell("star", np.v, np.h);
+                console.log("[FX] nova firing now @", np);
+                if (starEnt) startSupernovaAtStar(starEnt);
+                else startSupernovaAtCell(np.v, np.h);
+                addEventMarkerCell(np.v, np.h);
+              }, 3000);
+            } else {
+              console.log("[FX] nova (no position)", e);
+            }
+            break;
+          }
+
+          // ---- MOVEMENT: set heading immediately ----
+          case "ship_moved": {
+            const sh = findShipByName(p.shipName);
+            // Calibration disabled (forced bottom-left)
+            const toCell = normMaybe(p.to);
+            const fromCell = normMaybe(p.from) || toCell;
+            if (sh && toCell) {
+              const g = gridGeom();
+              const fromPx = gridToPx1(fromCell.v, fromCell.h, g);
+              const toPx   = gridToPx1(toCell.v, toCell.h, g);
+              const k = shipKey(sh);
+              const rec = shipMotion.get(k) || {};
+              rec.angle = Math.atan2(toPx.y - fromPx.y, toPx.x - fromPx.x);
+              rec.lastMoveAt = millis();
+              rec.lastX = toPx.x; rec.lastY = toPx.y;
+              shipMotion.set(k, rec);
+              console.log("[FX] heading nudge for", p.shipName, "→", toCell);
+              addEventMarkerCell(toCell.v, toCell.h);
+            }
+            break;
+          }
+
+          // other state events (shields/capture/base) left for future visuals
+          default: break;
+        }
+      }
+
       // -------- phaser test system --------
       const PHASER_DRAW_MS = 200;            // 0.5s to draw the beam
       const PHASER_HOLD_MS = 300;           // hold the full beam for 1s
@@ -1389,11 +1384,12 @@
         return { cell, offsetX, offsetY, gridW, gridH };
       }
 
-      // Center of a 1-based cell: (h - 0.5, v - 0.5)
+      // Center of a 1-based cell: (h - 0.5, v - 0.5) with (1,1) at BOTTOM-LEFT
+      // Invert Y so increasing v goes UP the screen and v=1 is at the bottom.
       function gridToPx1(v1, h1, g) {
         return {
           x: g.offsetX + (h1 - 0.5) * g.cell,
-          y: g.offsetY + (v1 - 0.5) * g.cell,
+          y: g.offsetY + g.gridH - (v1 - 0.5) * g.cell,
         };
       }
 
@@ -1675,6 +1671,207 @@
         // faint lensing ring in green
         noFill(); stroke(P.G[0], P.G[1], P.G[2], 110); strokeWeight(1.5 / currentStrokeScale());
         circle(x, y, radius * 2 + 6);
+      }
+
+      // ====== EVENT RESOLVERS & CELL-BASED STARTERS ======
+      function findShipByName(name) {
+        const n = String(name||"").toLowerCase();
+        return ships.find(s => String(s.shipName||s.name||"").toLowerCase() === n);
+      }
+      function findPlanetByName(name) {
+        const n = String(name||"").toLowerCase();
+        return planets.find(p => String(p.name||"").toLowerCase() === n);
+      }
+      function findEntityAtCell(kind, v, h) {
+        const arr = (kind === "ship") ? ships
+                 : (kind === "planet" || kind === "base") ? planets
+                 : (kind === "star") ? stars
+                 : (kind === "blackhole") ? blackholes
+                 : [];
+        return arr.find(e => e?.position?.v === v && e?.position?.h === h);
+      }
+
+      // ====== EVENT COORD NORMALIZATION (top-left → bottom-left) ======
+      function normalizeCell(cell) {
+        if (!cell || typeof cell.v !== "number" || typeof cell.h !== "number") return null;
+        let v = cell.v, h = cell.h;
+        if (EVENTS_V_IS_TOP_LEFT) v = ROWS - v + 1;
+        v = Math.max(1, Math.min(ROWS, Math.round(v)));
+        h = Math.max(1, Math.min(COLS, Math.round(h)));
+        return { v, h };
+      }
+      function normMaybe(cell) { const c = normalizeCell(cell); return c ? c : null; }
+
+      // Small explosion by cell
+      function startSmallExplosionAtCell(v, h) {
+        const g = gridGeom(); const p = gridToPx1(v, h, g);
+        const baseR = Math.max(6, g.cell * 0.28);
+        const parts = [];
+        for (let i=0;i<SX_PARTS;i++) parts.push({ ang: random(TWO_PI), spd: (0.9+random()*0.8)*g.cell });
+        smallExplosions.push({ x:p.x, y:p.y, t0: millis(), baseR, parts });
+      }
+      // Comm pulse by cell
+      function startCommAtCell(v, h) {
+        const g = gridGeom(); const p = gridToPx1(v, h, g);
+        const maxR = Math.max(g.cell * COMM_MAX_RADIUS_CELLS, 24);
+        comms.push({ x: p.x, y: p.y, t0: millis(), maxR });
+      }
+      // Supernova by cell
+      function startSupernovaAtCell(v, h) {
+        const g = gridGeom(); const p = gridToPx1(v, h, g);
+        const baseR = Math.max(6, g.cell * 0.35);
+        const parts = [];
+        for (let i = 0; i < SN_PARTICLES; i++) {
+          const ang = random(TWO_PI);
+          const speed = (0.9 + random() * 1.6) * g.cell;
+          const life = 0.7 + random() * 0.6;
+          parts.push({ ang, speed, life });
+        }
+        supernovas.push({ x: p.x, y: p.y, t0: millis(), baseR, parts });
+      }
+      // Phaser / Torpedo by cells
+      function firePhaserFromToCells(vFrom, hFrom, vTo, hTo) {
+        const g = gridGeom();
+        const start = gridToPx1(vFrom, hFrom, g);
+        const end   = gridToPx1(vTo,   hTo,   g);
+        phasers.push({ start, end, t0: millis() });
+      }
+      function fireTorpedoFromToCells(vFrom, hFrom, vTo, hTo) {
+        const g = gridGeom();
+        const start = gridToPx1(vFrom, hFrom, g);
+        const end   = gridToPx1(vTo,   hTo,   g);
+        const now = millis();
+        const aim = Math.atan2(end.y - start.y, end.x - start.x);
+        const sh = findEntityAtCell("ship", vFrom, hFrom);
+        const key = sh ? shipKey(sh) : `cell:${vFrom},${hFrom}`;
+        shipAim.set(key, { angle: aim, until: now + TORPEDO_TRAVEL_MS + 400 });
+        torpedoes.push({ start, end, t0: now, duration: TORPEDO_TRAVEL_MS, trail: [], exploded:false, explosionT:0 });
+      }
+
+      // ====== DEBUG: recent event markers (faint dots) ======
+      const EVT_MARKER_MS = 2500;
+      let eventMarkers = []; // {x,y,t0}
+      function addEventMarkerCell(v,h) {
+        if (!SHOW_EVENT_MARKERS) return;
+        const g = gridGeom(); const p = gridToPx1(v,h,g);
+        eventMarkers.push({ x:p.x, y:p.y, t0: millis() });
+      }
+      function drawEventMarkers() {
+        if (!SHOW_EVENT_MARKERS) return;
+        const now = millis();
+        for (let i = eventMarkers.length-1; i>=0; i--) {
+          const m = eventMarkers[i];
+          const t = now - m.t0;
+          if (t > EVT_MARKER_MS) { eventMarkers.splice(i,1); continue; }
+          const a = 200 * (1 - t/EVT_MARKER_MS);
+          noStroke(); fill(P.G[0], P.G[1], P.G[2], a);
+          withGlow(8, 'rgba(0,170,0,0.6)');
+          circle(m.x, m.y, 6);
+          clearGlow();
+        }
+      }
+
+      // ====== AUTO-CALIBRATION OF EVENT ORIGIN ======
+      // Try to determine if events' v-axis is top-left (downward) or bottom-left (upward)
+      function tryCalibrateEventAxisFrom(shipName, rawCell) {
+        if (EVENTS_V_CALIBRATED) return;
+        if (!shipName || !rawCell || typeof rawCell.v !== "number") return;
+        const sh = findShipByName(shipName);
+        if (!sh?.position?.v || !sh?.position?.h) return;
+        const rawV = Math.round(rawCell.v);
+        const rawH = Math.round(rawCell.h);
+        const restV = Math.round(sh.position.v);
+        const restH = Math.round(sh.position.h);
+        // Only calibrate when H matches (so we compare same column)
+        if (rawH !== restH) return;
+        const flippedV = ROWS - rawV + 1;
+        // If rawV already matches REST v -> events are bottom-left (no flip)
+        // If flippedV matches REST v -> events are top-left (need flip)
+        let topLeft;
+        if (rawV === restV)       topLeft = false;
+        else if (flippedV === restV) topLeft = true;
+        else return; // inconclusive
+        EVENTS_V_IS_TOP_LEFT = topLeft;
+        EVENTS_V_CALIBRATED = true;
+        console.log(
+          "[CALIBRATE] EVENTS_V_IS_TOP_LEFT =", EVENTS_V_IS_TOP_LEFT,
+          " (rawV:", rawV, "restV:", restV, "flippedV:", flippedV, ")"
+        );
+      }
+
+        // ====== LIVE EVENTS (SSE) ======
+        let es;                    // EventSource handle
+        let MIN_TS = 0;            // discard any event with ts < MIN_TS (skip backlog)
+        let SSE_CONNECTED = false; // connection state
+        let SSE_RETRY_MS = 1000;   // backoff starts at 1s
+        let SSE_LAST_EVENT_AT = 0; // for debugging/telemetry
+        let SSE_STATUS = "disconnected";
+
+        function sseStatusLog(...args){ console.log("[SSE]", ...args); }
+        function sseWarnLog(...args){ console.warn("[SSE]", ...args); }
+        function closeSSE(){ try { if (es) es.close(); } catch(_) {} es = null; }
+
+      function connectEventsStream() {
+          closeSSE();
+        MIN_TS = Date.now();
+        const base = EVENT_TYPES.length
+          ? `${EVENTS_API_BASE}/events?types=${encodeURIComponent(EVENT_TYPES.join(","))}`
+          : `${EVENTS_API_BASE}/events`;
+        const url = (base.includes('?') ? `${base}&since=${MIN_TS}` : `${base}?since=${MIN_TS}`);
+          sseStatusLog("opening:", url);
+        es = new EventSource(url, { withCredentials: false });
+          es.onopen  = () => {
+            SSE_CONNECTED = true;
+            SSE_RETRY_MS = 1000;
+            SSE_STATUS = "connected";
+            sseStatusLog("connected");
+          };
+          es.onerror = (e) => {
+            SSE_CONNECTED = false;
+            SSE_STATUS = `retrying in ${SSE_RETRY_MS}ms`;
+            sseWarnLog("disconnected / error", e, "— will retry in", SSE_RETRY_MS, "ms");
+            // Clean up and schedule reconnect with backoff
+            closeSSE();
+            const delay = SSE_RETRY_MS;
+            SSE_RETRY_MS = Math.min(SSE_RETRY_MS * 2, 30000); // cap at 30s
+            setTimeout(connectEventsStream, delay);
+          };
+        for (const t of EVENT_TYPES) {
+          es.addEventListener(t, (msg) => {
+              sseStatusLog("raw", t, msg?.data);
+            try {
+              const evt = JSON.parse(msg.data);
+              if (evt.ts && evt.ts < MIN_TS) {
+                  sseStatusLog("skip-backlog", t, evt.ts, "<", MIN_TS);
+                return;
+              }
+                SSE_CONNECTED = true;
+                SSE_STATUS = "connected";
+                SSE_LAST_EVENT_AT = Date.now();
+                sseStatusLog("evt", t, evt);
+              handleLiveEvent(evt);
+            } catch (e) {
+                sseWarnLog("malformed", t, msg?.data, e);
+            }
+          });
+        }
+        es.onmessage = (msg) => {
+            sseStatusLog("raw:default", msg?.data);
+          try {
+            const evt = JSON.parse(msg.data);
+            if (evt.ts && evt.ts < MIN_TS) {
+                sseStatusLog("skip-backlog", evt?.type || "default", evt.ts, "<", MIN_TS);
+              return;
+            }
+              SSE_CONNECTED = true;
+              SSE_STATUS = "connected";
+              SSE_LAST_EVENT_AT = Date.now();
+              sseStatusLog("evt:default", evt?.type || "default", evt);
+            handleLiveEvent(evt);
+          } catch (e) {
+              sseWarnLog("malformed:default", msg?.data, e);
+          }
+        };
       }
 
       // ---- Ship glyphs (all phosphor green) ----
@@ -2010,6 +2207,13 @@
       }
 
       function keyPressed() {
+        // 'K' key: toggle event coordinate origin manually
+        if (key === 'k' || key === 'K') {
+          EVENTS_V_IS_TOP_LEFT = !EVENTS_V_IS_TOP_LEFT;
+          EVENTS_V_CALIBRATED = true;
+          console.log("[TOGGLE] EVENTS_V_IS_TOP_LEFT =", EVENTS_V_IS_TOP_LEFT, "(manual)");
+        }
+        // 'Z' key: toggle zoom behavior
         if (key === 'z' || key === 'Z') {
           // Toggle behavior:
           // - If turning ON: start from full grid and zoom into center
@@ -2041,17 +2245,26 @@
           textFont('ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace');
         }
         textSize(12);
-        // keep REST polling and start live events (fresh only)
-        refresh().finally(schedule);
-        connectEventsStream();
+          // keep REST polling and start live events (fresh only)
+          refresh().finally(schedule);
+          // Start live SSE (fresh-only)
+          connectEventsStream();
+          // If the tab was loaded while offline and comes back, retry quickly.
+          window.addEventListener("online", () => {
+            sseStatusLog("online — forcing SSE reconnect");
+            SSE_RETRY_MS = 1000;
+            connectEventsStream();
+          });
+          // Cleanly close SSE when leaving page
+          window.addEventListener("beforeunload", () => {
+            sseStatusLog("closing SSE");
+            closeSSE();
+          });
       }
 
       function windowResized() {
         resizeCanvas(windowWidth, windowHeight);
       }
-
-      // Clean up EventSource on page unload
-      window.addEventListener('beforeunload', () => { try { eventSource?.close(); } catch(_){} });
 
       function draw() {
         background(5, 6, 8);
@@ -2236,30 +2449,40 @@
           }
         }
 
-        // Torpedoes & Phasers should scale/translate with the world,
-        // so update/draw them BEFORE we pop the zoom transform.
-        // Test spawners (disabled when ENABLE_TEST_EVENTS=false)
-        if (ENABLE_TEST_EVENTS) {
+        // Torpedoes & phasers (world space)
+        if (typeof ENABLE_TEST_EVENTS === "undefined" || ENABLE_TEST_EVENTS) {
+          // optional test spawners (kept gated)
           torpedoTestTicker();
           phaserTestTicker();
-          supernovaTestTicker();
-          smallExplosionTestTicker();
-          commTestTicker();
-          dockTestTicker();
         }
-
-        // Always draw active effects (SSE/live events also add to these)
         updateAndDrawTorpedoes();
         updateAndDrawPhasers();
+
+        // Supernovas / explosions (world space)
+        if (typeof ENABLE_TEST_EVENTS === "undefined" || ENABLE_TEST_EVENTS) {
+          supernovaTestTicker();
+          smallExplosionTestTicker();
+        }
         updateAndDrawSupernovas();
         updateAndDrawSmallExplosions();
-        // NEW: live-driven FX (world space)
+        // Debug: show where events landed
+        drawEventMarkers();
+        // Live-driven shield/capture/base FX (world space)
         updateAndDrawShieldRipples();   // shields
         updateAndDrawCaptures();        // planet captured
         updateAndDrawBuilds();          // base created
         updateAndDrawRemovals();        // base removed
-        // Comms & Dock
+
+        // Comms (world space)
+        if (typeof ENABLE_TEST_EVENTS === "undefined" || ENABLE_TEST_EVENTS) {
+          commTestTicker();
+        }
         updateAndDrawComms();
+
+        // Dock effect (world space)
+        if (typeof ENABLE_TEST_EVENTS === "undefined" || ENABLE_TEST_EVENTS) {
+          dockTestTicker();
+        }
         updateAndDrawDocks();
 
   popZoomTransform(applied);
@@ -2268,16 +2491,31 @@
         // Subtle raster over the GRID only (dark, barely-there) — draw before HUD so HUD stays crisp
         drawSubtleRasterOverlayClipped(g);
 
-        // HUD (screen space)
-        if (HUD_MODE === "battlezone") {
-          drawHUDStatsBattlezone(g);
-        } else {
-          drawHUDStatsPanel(g);
+        // HUD (screen space) — draw only when zoom is active
+        if (isZoomActive()) {
+          if (HUD_MODE === "battlezone") {
+            drawHUDStatsBattlezone(g);
+          } else {
+            drawHUDStatsPanel(g);
+          }
         }
 
-        // HUD (footer)
-        noStroke(); fill(146, 154, 168);
-        text("last update: " + new Date(timestamp).toLocaleTimeString(), 12, height - 12);
+          // HUD (footer)
+          noStroke();
+          fill(146, 154, 168);
+          const ts = timestamp ? new Date(timestamp).toLocaleTimeString() : "—";
+          const evStr = `events: ${SSE_STATUS}`;
+          text(`last update: ${ts}`, 12, height - 12);
+          // simple inline event status indicator (right side)
+          const evTextW = textWidth(evStr);
+          const pad = 12;
+          // colored dot
+          const dotX = width - evTextW - pad - 12;
+          const dotY = height - 16;
+          fill(SSE_CONNECTED ? 0 : 200, SSE_CONNECTED ? 170 : 80, SSE_CONNECTED ? 0 : 80);
+          circle(dotX, dotY, 8);
+          fill(146, 154, 168);
+          text(evStr, dotX + 12, height - 12);
       }
     </script>
   </body>
